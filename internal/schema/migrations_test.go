@@ -339,6 +339,7 @@ var renameAsideArtifacts = []struct {
 	{65, "performance_issues", "performance_issues_pre065"},
 	{66, "webhooks", "webhooks_pre066"},
 	{68, "incidents", "incidents_pre068"},
+	{69, "mcp_tokens", "mcp_tokens_pre069"},
 }
 
 // restoreRenameAsides reverses the rename-aside migrations that the ledger

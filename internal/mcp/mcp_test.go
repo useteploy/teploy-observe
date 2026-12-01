@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/useteploy/teploy-observe/internal/audit"
 )
@@ -22,7 +23,7 @@ type memVerifier struct{ tokens map[string]Token }
 
 func (m *memVerifier) Verify(_ context.Context, plaintext string) (Token, bool) {
 	t, ok := m.tokens[plaintext]
-	if !ok || t.Revoked() {
+	if !ok || t.Revoked() || t.ExpiredAt(time.Now().UTC().UnixMilli()) {
 		return Token{}, false
 	}
 	return t, true
@@ -53,6 +54,7 @@ type fakeBackend struct {
 	calls []string
 	// generated is what GenerateSQL hands back, standing in for the LLM.
 	generated string
+	acked     map[string]IncidentAckResult
 }
 
 func (f *fakeBackend) rec(s string) (string, error) {
@@ -82,6 +84,28 @@ func (f *fakeBackend) ActiveIncidents(_ context.Context, site string) (string, e
 }
 func (f *fakeBackend) IncidentsInRange(_ context.Context, site string, from, to int64) (string, error) {
 	return f.rec(fmt.Sprintf("incidents_range %s %d %d", site, from, to))
+}
+func (f *fakeBackend) AckIncident(_ context.Context, id, actor, note string) (IncidentAckResult, error) {
+	f.calls = append(f.calls, fmt.Sprintf("incident_ack %s %s", id, actor))
+	if f.acked == nil {
+		f.acked = map[string]IncidentAckResult{}
+	}
+	if prev, ok := f.acked[id]; ok {
+		prev.AlreadyAcked = true
+		return prev, nil
+	}
+	res := IncidentAckResult{
+		IncidentID:     id,
+		SiteID:         "default",
+		Title:          "Test incident",
+		Severity:       "critical",
+		AcknowledgedAt: 1700000000000,
+		AcknowledgedBy: actor,
+		AckNote:        note,
+		AlreadyAcked:   false,
+	}
+	f.acked[id] = res
+	return res, nil
 }
 func (f *fakeBackend) LiveStats(_ context.Context, site string, minutes int) (string, error) {
 	return f.rec(fmt.Sprintf("live %s %d", site, minutes))
@@ -245,20 +269,26 @@ func TestInitializeAndToolsList(t *testing.T) {
 	}
 }
 
-// The shipped v1 surface, pinned. A tool added without a decision about what it
-// can reach breaks this test.
+// The shipped MCP tool surface, pinned. A tool added without a decision about
+// what it can reach breaks this test.
 func TestShippedToolSet(t *testing.T) {
 	want := []string{
-		"observe_ask", "observe_explain", "observe_list_flags", "observe_list_incidents",
-		"observe_live_stats", "observe_query", "observe_tables",
+		"observe_ask", "observe_explain", "observe_incident_ack", "observe_list_flags",
+		"observe_list_incidents", "observe_live_stats", "observe_query", "observe_tables",
 	}
 	got := ToolNames(Tools(&fakeBackend{}))
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("tool set = %v, want %v", got, want)
 	}
 	for _, tl := range Tools(&fakeBackend{}) {
+		if tl.Name == "observe_incident_ack" {
+			if tl.ReadOnly || tl.RequiredScope != ScopeIncidentsAck {
+				t.Fatalf("observe_incident_ack must be non-read-only and require %q: %+v", ScopeIncidentsAck, tl)
+			}
+			continue
+		}
 		if !tl.ReadOnly {
-			t.Fatalf("v1 ships read-only tools only; %s is not", tl.Name)
+			t.Fatalf("only observe_incident_ack is non-read-only; %s is not", tl.Name)
 		}
 	}
 }
