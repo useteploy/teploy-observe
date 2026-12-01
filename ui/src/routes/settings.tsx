@@ -3,6 +3,7 @@ import { readAIConfig } from "../lib/aiConfig.js";
 import { settingsApi } from "../api/settings.js";
 import type { Site, Webhook, User, ShareLink, APIKeyInfo, MCPToken, ServiceToken } from "../api/settings.js";
 import { parseServiceTokenLink, settingsTabFromLink } from "../lib/serviceTokenLink.js";
+import { formatTokenExpiry, parseTokenExpiryInput, tokenStatus } from "../lib/tokenExpiry.js";
 import { get } from "../api/helpers.js";
 import StatusBadge from "../components/shared/StatusBadge.js";
 import Modal from "../components/shared/Modal.js";
@@ -809,13 +810,21 @@ function APIKeysSection() {
 // What is different is the boundary note — Observe holds personal data and Dash
 // does not, so the panel has to say what a token can actually reach before
 // somebody hands one to an agent.
+const MCP_SCOPES: Array<{ value: string; hint: string }> = [
+  { value: "incidents:ack", hint: "Acknowledge incidents via observe_incident_ack (separately granted write; never implied by viewer or editor)" },
+  { value: "incidents:read", hint: "Limit reads to incidents only (hides SQL, live stats, and feature flag tools)" },
+];
+
 function MCPSection() {
   const [tokens, setTokens] = useState<MCPToken[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
   const [formName, setFormName] = useState("");
   const [formRole, setFormRole] = useState("viewer");
+  const [formScopes, setFormScopes] = useState<string[]>([]);
+  const [formExpiresAt, setFormExpiresAt] = useState("");
   const [newToken, setNewToken] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokeLoading, setRevokeLoading] = useState(false);
@@ -830,17 +839,36 @@ function MCPSection() {
     refresh().catch(() => setTokens([])).finally(() => setLoading(false));
   }, []);
 
+  const toggleScope = (scope: string) => {
+    setFormScopes(prev => prev.includes(scope) ? prev.filter(s => s !== scope) : [...prev, scope]);
+  };
+
   const handleCreate = async () => {
     if (!formName.trim()) return;
+    const parsed = parseTokenExpiryInput(formExpiresAt);
+    if (parsed.error) {
+      setCreateError(parsed.error);
+      return;
+    }
     setCreating(true);
+    setCreateError("");
     try {
-      const result = await settingsApi.createMCPToken({ name: formName.trim(), role: formRole });
+      const result = await settingsApi.createMCPToken({
+        name: formName.trim(),
+        role: formRole,
+        scopes: formScopes.length > 0 ? formScopes : undefined,
+        expires_at: parsed.expiresAt,
+      });
       setNewToken(result.token);
       setShowCreate(false);
       setFormName("");
+      setFormScopes([]);
+      setFormExpiresAt("");
       await refresh();
-    } catch (err) { console.error("Failed to create MCP token:", err); }
-    finally { setCreating(false); }
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : "Failed to create MCP token");
+      console.error("Failed to create MCP token:", err);
+    } finally { setCreating(false); }
   };
 
   const handleRevoke = async () => {
@@ -887,11 +915,15 @@ function MCPSection() {
         <div class="settings-list">
           {tokens.map(t => (
             <div key={t.id} class="settings-row">
-              <StatusBadge status={t.revoked_at ? "disabled" : "enabled"} size="sm" />
+              <StatusBadge status={tokenStatus(t)} size="sm" />
               <span class="settings-row-name">{t.name}</span>
               <span class="settings-row-value">
-                {t.role} · <code style={{ fontSize: "11px" }}>{t.id}</code>
+                {t.role}
+                {t.scopes && t.scopes.length > 0 ? ` · ${t.scopes.join(", ")}` : ""}
+                {" · "}
+                <code style={{ fontSize: "11px" }}>{t.id}</code>
               </span>
+              <span class="settings-row-date">{formatTokenExpiry(t, formatDate)}</span>
               <span class="settings-row-date">
                 {t.last_used_at ? `last used ${formatDate(t.last_used_at)}` : "never used"}
               </span>
@@ -925,6 +957,24 @@ function MCPSection() {
             The role governs mutation only. Neither role reaches personal data.
           </div>
         </div>
+        <div class="obs-form-group">
+          <label class="obs-label">Scopes (optional)</label>
+          {MCP_SCOPES.map(s => (
+            <label key={s.value} style={{ display: "flex", gap: "8px", alignItems: "baseline", marginBottom: "6px" }}>
+              <input type="checkbox" checked={formScopes.includes(s.value)} onChange={() => toggleScope(s.value)} />
+              <span><code style={{ fontSize: "11px" }}>{s.value}</code> {s.hint}</span>
+            </label>
+          ))}
+        </div>
+        <div class="obs-form-group">
+          <label class="obs-label">Expires at (optional)</label>
+          <input class="obs-input" type="datetime-local" value={formExpiresAt}
+            onInput={(e) => setFormExpiresAt((e.target as HTMLInputElement).value)} />
+          <div class="settings-key-note" style={{ marginTop: "6px" }}>
+            Leave blank for a token that does not expire.
+          </div>
+        </div>
+        {createError && <div class="settings-key-note">{createError}</div>}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "8px" }}>
           <button class="obs-btn" onClick={() => setShowCreate(false)}>Cancel</button>
           <button class="obs-btn obs-btn--primary" onClick={handleCreate} disabled={creating || !formName.trim()}>
@@ -954,6 +1004,8 @@ const SERVICE_SCOPES: Array<{ value: string; hint: string }> = [
   { value: "share:mint", hint: "Mint share links for its own sites; a share link reads that site's dashboard" },
   { value: "webhooks:write", hint: "Add and remove webhooks on its own sites. Warning: this sends alert titles, which can contain error text from your data, to any public URL the token names" },
   { value: "alerts:read", hint: "Read alert rules and history for its own sites" },
+  { value: "incidents:read", hint: "Read active and historical incidents for its own sites" },
+  { value: "incidents:ack", hint: "Acknowledge incidents on its own sites (separately granted write)" },
 ];
 
 function ServiceTokensSection() {
@@ -965,6 +1017,7 @@ function ServiceTokensSection() {
   const [formName, setFormName] = useState("");
   const [formManagedBy, setFormManagedBy] = useState("");
   const [formScopes, setFormScopes] = useState<string[]>([]);
+  const [formExpiresAt, setFormExpiresAt] = useState("");
   const [newToken, setNewToken] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokeLoading, setRevokeLoading] = useState(false);
@@ -993,6 +1046,11 @@ function ServiceTokensSection() {
 
   const handleCreate = async () => {
     if (!formName.trim() || formScopes.length === 0) return;
+    const parsed = parseTokenExpiryInput(formExpiresAt);
+    if (parsed.error) {
+      setCreateError(parsed.error);
+      return;
+    }
     setCreating(true);
     setCreateError("");
     try {
@@ -1000,12 +1058,14 @@ function ServiceTokensSection() {
         name: formName.trim(),
         managed_by: formManagedBy.trim() || undefined,
         scopes: formScopes,
+        expires_at: parsed.expiresAt,
       });
       setNewToken(result.token);
       setShowCreate(false);
       setFormName("");
       setFormManagedBy("");
       setFormScopes([]);
+      setFormExpiresAt("");
       await refresh();
     } catch (err) {
       setCreateError(err instanceof Error ? err.message : "Creating the token failed");
@@ -1053,11 +1113,12 @@ function ServiceTokensSection() {
         <div class="settings-list">
           {tokens.map(t => (
             <div key={t.id} class="settings-row">
-              <StatusBadge status={t.revoked_at ? "disabled" : "enabled"} size="sm" />
+              <StatusBadge status={tokenStatus(t)} size="sm" />
               <span class="settings-row-name">{t.name}</span>
               <span class="settings-row-value">
                 {t.scopes.join(", ")} · manages {t.managed_by} · <code style={{ fontSize: "11px" }}>{t.id}</code>
               </span>
+              <span class="settings-row-date">{formatTokenExpiry(t, formatDate)}</span>
               <span class="settings-row-date">
                 {t.last_used_at ? `last used ${formatDate(t.last_used_at)}` : "never used"}
               </span>
@@ -1095,6 +1156,14 @@ function ServiceTokensSection() {
               <span><code style={{ fontSize: "11px" }}>{s.value}</code> {s.hint}</span>
             </label>
           ))}
+        </div>
+        <div class="obs-form-group">
+          <label class="obs-label">Expires at (optional)</label>
+          <input class="obs-input" type="datetime-local" value={formExpiresAt}
+            onInput={(e) => setFormExpiresAt((e.target as HTMLInputElement).value)} />
+          <div class="settings-key-note" style={{ marginTop: "6px" }}>
+            Leave blank for a token that does not expire.
+          </div>
         </div>
         {createError && <div class="settings-key-note">{createError}</div>}
         <div style={{ display: "flex", justifyContent: "flex-end", gap: "8px", marginTop: "8px" }}>
