@@ -68,7 +68,7 @@ func (s *AlertService) RecoverCron(ctx context.Context, cron CronMonitorRef, gra
 			return err
 		}
 		for _, inc := range active {
-			if err := s.incidents.CloseTx(ctx, sql, inc.IncidentID); err != nil {
+			if err := s.incidents.CloseByTx(ctx, sql, inc.IncidentID, "cron"); err != nil {
 				return err
 			}
 			if err := s.incidents.RecordEventTx(ctx, sql, "recovered-"+inc.IncidentID, inc.IncidentID, s.now().UnixMilli(), incidents.EventRecovered, "cron", "cron heartbeat recovered"); err != nil {

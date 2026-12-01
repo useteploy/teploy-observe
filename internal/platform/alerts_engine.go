@@ -312,7 +312,7 @@ func (s *AlertService) commitEdge(ctx context.Context, in edgeInput) error {
 			}
 		}
 		if in.closeIncident {
-			if err := s.incidents.CloseTx(ctx, sqlc, in.incidentID); err != nil {
+			if err := s.incidents.CloseByTx(ctx, sqlc, in.incidentID, "alert"); err != nil {
 				return err
 			}
 		}
