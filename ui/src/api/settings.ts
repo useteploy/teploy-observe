@@ -33,14 +33,16 @@ export interface User {
 // createServiceToken; nothing else ever carries it.
 export interface ServiceToken {
   id: string; name: string; managed_by: string; scopes: string[];
-  created_by: string; created_at: number; last_used_at: number; revoked_at: number;
+  created_by: string; created_at: number; last_used_at: number;
+  expires_at: number; expired?: boolean; revoked_at: number;
 }
 
 // An MCP access token. The secret itself is returned exactly once, by
 // createMCPToken; nothing else ever carries it.
 export interface MCPToken {
-  id: string; name: string; role: string;
-  created_at: number; last_used_at: number; revoked_at: number;
+  id: string; name: string; role: string; scopes?: string[];
+  created_at: number; last_used_at: number;
+  expires_at: number; expired?: boolean; revoked_at: number;
 }
 
 export interface ShareLink {
@@ -90,14 +92,14 @@ export const settingsApi = {
 
   // Service tokens
   serviceTokens: () => get<ServiceToken[]>(`${BASE}/service-tokens`),
-  createServiceToken: (data: { name: string; managed_by?: string; scopes: string[] }) =>
+  createServiceToken: (data: { name: string; managed_by?: string; scopes: string[]; expires_at?: number }) =>
     post<{ token: string; record: ServiceToken }>(`${BASE}/service-tokens`, data),
   revokeServiceToken: (tokenId: string) =>
     del(`${BASE}/service-tokens/${tokenId}`),
 
   // MCP tokens
   mcpTokens: () => get<MCPToken[]>(`${BASE}/mcp/tokens`),
-  createMCPToken: (data: { name: string; role: string }) =>
+  createMCPToken: (data: { name: string; role: string; scopes?: string[]; expires_at?: number }) =>
     post<{ token: string; record: MCPToken }>(`${BASE}/mcp/tokens`, data),
   revokeMCPToken: (tokenId: string) =>
     del(`${BASE}/mcp/tokens/${tokenId}`),

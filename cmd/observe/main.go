@@ -1339,7 +1339,7 @@ func main() {
 	r.Handle("DELETE /api/v1/service-tokens/{token_id}", jwtMW(requireAdmin(serviceTokensRevokeHandler(svcStore))))
 	(&serviceAPI{
 		tokens: svcStore, sites: siteSvc, keys: authSvc, shares: shareSvc,
-		webhooks: webhookSvc, alerts: alertSvc, audit: auditSvc,
+		webhooks: webhookSvc, alerts: alertSvc, incidents: incidentSvc, audit: auditSvc,
 		limit: ipRateLimitMW(ingest.NewRateLimiter(300, time.Minute, 600)),
 	}).register(r)
 	r.Handle("POST /api/v1/sites/{site_id}/adopt", jwtMW(requireAdmin(boundedRequestBody(64<<10)(adoptSiteHandler(siteSvc, auditSvc)))))
@@ -1354,14 +1354,14 @@ func main() {
 	r.Handle("POST /api/v1/exports/scheduled/{export_id}/run", jwtMW(requireAdmin(exportsRunNowHandler(scheduledExportSvc))))
 	r.Handle("GET /api/v1/exports/scheduled/{export_id}/runs", jwtMW(requireAdmin(exportsRunsHandler(scheduledExportSvc))))
 
-	// --- Incidents (admin+editor may create/close; all roles may read) ---
+	// --- Incidents (admin+editor may create/close/ack; all roles may read) ---
 	r.Handle("GET /api/v1/incidents", jwtMW(incidentsListHandler(incidentSvc)))
 	r.Handle("POST /api/v1/incidents", jwtMW(requireEditor(incidentsCreateHandler(incidentSvc))))
-	r.Handle("POST /api/v1/incidents/{incident_id}/close", jwtMW(requireEditor(incidentsCloseHandler(incidentSvc))))
+	r.Handle("POST /api/v1/incidents/{incident_id}/close", jwtMW(requireEditor(incidentsCloseHandler(incidentSvc, authSvc))))
 	// O10: incident acknowledgment + the append-only timeline (opened /
-	// recovered / notified / suppressed / ack), and maintenance windows
+	// recovered / notified / suppressed / ack / closed), and maintenance windows
 	// (delivery suppression only - evaluation keeps recording).
-	r.Handle("POST /api/v1/incidents/{incident_id}/ack", jwtMW(requireEditor(incidentsAckHandler(incidentSvc, authSvc))))
+	r.Handle("POST /api/v1/incidents/{incident_id}/ack", jwtMW(requireEditor(boundedRequestBody(64<<10)(incidentsAckHandler(incidentSvc, authSvc, auditSvc)))))
 	r.Handle("GET /api/v1/incidents/{incident_id}/timeline", jwtMW(incidentsTimelineHandler(incidentSvc)))
 	r.Handle("GET /api/v1/maintenance-windows", jwtMW(maintenanceListHandler(maintenanceSvc)))
 	r.Handle("POST /api/v1/maintenance-windows", jwtMW(requireEditor(maintenanceCreateHandler(maintenanceSvc, authSvc))))
@@ -3382,25 +3382,39 @@ func incidentsCreateHandler(svc *incidents.Service) http.HandlerFunc {
 	}
 }
 
-func incidentsCloseHandler(svc *incidents.Service) http.HandlerFunc {
+func incidentsCloseHandler(svc *incidents.Service, authSvc *auth.AuthService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("incident_id")
 		if id == "" {
-			http.Error(w, "incident_id required", http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "incident_id required")
 			return
 		}
-		if err := svc.Close(r.Context(), id); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		actor := requestActor(authSvc, r)
+		if _, err := svc.CloseBy(r.Context(), id, actor); err != nil {
+			if errors.Is(err, incidents.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "incident not found")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-// requestActor resolves the username behind the request's bearer token (the
-// audit middleware's claims shape). Empty string when unattributable - the
-// services fall back to a labeled unknown rather than rejecting the action.
+// requestActor resolves the username behind the request's authenticated
+// session claims (from JWTAuthMiddleware) or bearer token. Empty string when
+// unattributable - the services fall back to a labeled unknown rather than
+// rejecting the action.
 func requestActor(authSvc *auth.AuthService, r *http.Request) string {
+	if claims, err := neutronauth.ClaimsFromContext(r.Context()); err == nil {
+		if u, _ := claims["username"].(string); u != "" {
+			return u
+		}
+	}
+	if authSvc == nil {
+		return ""
+	}
 	header := r.Header.Get("Authorization")
 	if !strings.HasPrefix(header, "Bearer ") {
 		return ""
@@ -3413,21 +3427,68 @@ func requestActor(authSvc *auth.AuthService, r *http.Request) string {
 	return u
 }
 
-// O10: acknowledge an incident - recorded on the incident (idempotent) and
-// on its timeline with actor and time.
-func incidentsAckHandler(svc *incidents.Service, authSvc *auth.AuthService) http.HandlerFunc {
+// O10 / Lane 2.1: acknowledge an incident through the shared AckIncident
+// service function. Accepts an optional bounded JSON note, returns 404 for an
+// unknown id, returns the current state idempotently, and audits the initial
+// acknowledgement in the tamper-evident trail without emitting a duplicate
+// audit entry on repeat acks.
+func incidentsAckHandler(svc *incidents.Service, authSvc *auth.AuthService, rec auditRecorder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := r.PathValue("incident_id")
 		if id == "" {
-			http.Error(w, "incident_id required", http.StatusBadRequest)
+			writeJSONError(w, http.StatusBadRequest, "incident_id required")
+			return
+		}
+		var in struct {
+			Note string `json:"note"`
+		}
+		if err := decodeServiceBody(r, &in); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 			return
 		}
 		actor := requestActor(authSvc, r)
-		if err := svc.Ack(r.Context(), id, actor); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		res, err := svc.AckIncident(r.Context(), incidents.AckInput{
+			IncidentID: id,
+			Actor:      actor,
+			Note:       in.Note,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, incidents.ErrInvalidNote):
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+			case errors.Is(err, incidents.ErrNotFound):
+				writeJSONError(w, http.StatusNotFound, "incident not found")
+			default:
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+			}
 			return
 		}
-		w.WriteHeader(204)
+		skipMiddlewareAudit(r)
+		if !res.AlreadyAcked && rec != nil {
+			meta := map[string]any{
+				"incident_id":     res.Incident.IncidentID,
+				"acknowledged_by": res.Incident.AcknowledgedBy,
+				"repeat":          false,
+			}
+			if res.Incident.AckNote != "" {
+				meta["note"] = res.Incident.AckNote
+			}
+			actx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+			_ = rec.Record(actx, audit.AuditEvent{
+				SiteID:    res.Incident.SiteID,
+				Actor:     actor,
+				ActorType: audit.ActorUser,
+				Action:    "incidents.ack",
+				Target:    res.Incident.IncidentID,
+				Result:    audit.ResultSuccess,
+				SourceIP:  ingest.ClientIPFromContext(r.Context()),
+				UserAgent: truncateAuditField(r.UserAgent()),
+				Metadata:  audit.MarshalMetadata(meta),
+			})
+			cancel()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(res)
 	}
 }
 

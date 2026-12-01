@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"github.com/useteploy/teploy-observe/internal/explorer"
@@ -93,6 +97,30 @@ func (b *mcpBackend) IncidentsInRange(ctx context.Context, siteID string, from, 
 	return encodeJSON(list)
 }
 
+func (b *mcpBackend) AckIncident(ctx context.Context, incidentID, actor, note string) (mcp.IncidentAckResult, error) {
+	res, err := b.incidents.AckIncident(ctx, incidents.AckInput{
+		IncidentID: incidentID,
+		Actor:      actor,
+		Note:       note,
+	})
+	if err != nil {
+		if errors.Is(err, incidents.ErrNotFound) {
+			return mcp.IncidentAckResult{}, fmt.Errorf("incident not found")
+		}
+		return mcp.IncidentAckResult{}, err
+	}
+	return mcp.IncidentAckResult{
+		IncidentID:     res.Incident.IncidentID,
+		SiteID:         res.Incident.SiteID,
+		Title:          res.Incident.Title,
+		Severity:       res.Incident.Severity,
+		AcknowledgedAt: res.Incident.AcknowledgedAt,
+		AcknowledgedBy: res.Incident.AcknowledgedBy,
+		AckNote:        res.Incident.AckNote,
+		AlreadyAcked:   res.AlreadyAcked,
+	}, nil
+}
+
 func (b *mcpBackend) LiveStats(ctx context.Context, siteID string, minutes int) (string, error) {
 	count, err := b.stats.RealtimeVisitors(ctx, siteID, minutes)
 	if err != nil {
@@ -170,17 +198,66 @@ func mcpTokensListHandler(store *mcp.TokenStore) http.HandlerFunc {
 	}
 }
 
+// parseExpiresAt decodes an optional token expiry timestamp from JSON.
+// Accepts omitted/null/0/"" (no expiry), an integer epoch-millisecond
+// timestamp, or an RFC3339 timestamp string.
+func parseExpiresAt(raw json.RawMessage) (int64, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, fmt.Errorf("expires_at must be an epoch-millisecond integer or RFC3339 timestamp")
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return 0, fmt.Errorf("expires_at must be an epoch-millisecond integer or RFC3339 timestamp")
+		}
+		ms := t.UTC().UnixMilli()
+		if ms <= 0 {
+			return 0, fmt.Errorf("expires_at must be in the future")
+		}
+		return ms, nil
+	}
+	n, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("expires_at must be an epoch-millisecond integer or RFC3339 timestamp")
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("expires_at must not be negative")
+	}
+	return n, nil
+}
+
 func mcpTokensCreateHandler(store *mcp.TokenStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			Name string `json:"name"`
-			Role string `json:"role"`
+			Name      string          `json:"name"`
+			Role      string          `json:"role"`
+			Scopes    []string        `json:"scopes"`
+			ExpiresAt json.RawMessage `json:"expires_at"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&input); err != nil {
 			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
 			return
 		}
-		plaintext, tok, err := store.Create(r.Context(), input.Name, input.Role)
+		expiresAt, err := parseExpiresAt(input.ExpiresAt)
+		if err != nil {
+			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
+			return
+		}
+		plaintext, tok, err := store.CreateWithOptions(r.Context(), input.Name, input.Role, mcp.CreateOptions{
+			Scopes:    input.Scopes,
+			ExpiresAt: expiresAt,
+		})
 		if err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, err.Error()), http.StatusBadRequest)
 			return

@@ -40,6 +40,8 @@ const (
 	ScopeShareMint     = "share:mint"
 	ScopeWebhooksWrite = "webhooks:write"
 	ScopeAlertsRead    = "alerts:read"
+	ScopeIncidentsRead = "incidents:read"
+	ScopeIncidentsAck  = "incidents:ack"
 )
 
 var validScopes = map[string]bool{
@@ -48,6 +50,8 @@ var validScopes = map[string]bool{
 	ScopeShareMint:     true,
 	ScopeWebhooksWrite: true,
 	ScopeAlertsRead:    true,
+	ScopeIncidentsRead: true,
+	ScopeIncidentsAck:  true,
 }
 
 // NormalizeScopes validates a requested scope list. Unlike telemetry keys there
@@ -82,6 +86,8 @@ type Token struct {
 	CreatedBy  string   `json:"created_by"`
 	CreatedAt  int64    `json:"created_at"`
 	LastUsedAt int64    `json:"last_used_at"`
+	ExpiresAt  int64    `json:"expires_at"`
+	Expired    bool     `json:"expired"`
 	RevokedAt  int64    `json:"revoked_at"`
 
 	hash      string
@@ -101,8 +107,12 @@ func (t Token) Has(scope string) bool {
 // Revoked reports whether the token has been revoked.
 func (t Token) Revoked() bool { return t.RevokedAt > 0 }
 
+// ExpiredAt reports whether the token has expired at epoch-millisecond time now.
+// Zero ExpiresAt means the token has no expiry (preserving existing tokens).
+func (t Token) ExpiredAt(now int64) bool { return t.ExpiresAt > 0 && now >= t.ExpiresAt }
+
 // ErrInvalid means the presented value is not a live service token.
-var ErrInvalid = errors.New("invalid or revoked service token")
+var ErrInvalid = errors.New("invalid, expired, or revoked service token")
 
 // ErrUnavailable means the store could not answer. It is not a verdict on the
 // credential: a caller must not retire a good token because the database
@@ -135,11 +145,19 @@ type Store struct {
 	stamped map[string]int64
 	// usedInterval is lastUsedInterval; tests shorten it.
 	usedInterval time.Duration
+	now          func() time.Time
 }
 
 // NewStore wires the store to the shared Nucleus client.
 func NewStore(db *nucleus.Client) *Store {
 	return &Store{db: db, stamped: map[string]int64{}, usedInterval: lastUsedInterval}
+}
+
+func (s *Store) nowMs() int64 {
+	if s.now != nil {
+		return s.now().UTC().UnixMilli()
+	}
+	return time.Now().UTC().UnixMilli()
 }
 
 // ValidFormat reports whether v has the shape of a token this package mints. It
@@ -173,11 +191,18 @@ func cleanLabel(field, v string) (string, error) {
 	return v, nil
 }
 
-// Create mints a token and returns its plaintext, shown once. managedBy names
-// the namespace of sites the token acts on and defaults to name, so minting a
-// replacement under the same name inherits the old token's sites. createdBy
-// must identify the admin: a token nobody can be held to is refused.
+// Create mints a token with no expiry and returns its plaintext, shown once.
+// managedBy names the namespace of sites the token acts on and defaults to
+// name, so minting a replacement under the same name inherits the old token's
+// sites. createdBy must identify the admin: a token nobody can be held to is
+// refused.
 func (s *Store) Create(ctx context.Context, name, managedBy, createdBy string, scopes []string) (string, Token, error) {
+	return s.CreateWithExpiry(ctx, name, managedBy, createdBy, scopes, 0)
+}
+
+// CreateWithExpiry mints a token with an optional future expiry timestamp
+// (epoch milliseconds; 0 means no expiry).
+func (s *Store) CreateWithExpiry(ctx context.Context, name, managedBy, createdBy string, scopes []string, expiresAt int64) (string, Token, error) {
 	name, err := cleanLabel("name", name)
 	if err != nil {
 		return "", Token{}, err
@@ -196,6 +221,13 @@ func (s *Store) Create(ctx context.Context, name, managedBy, createdBy string, s
 	if err != nil {
 		return "", Token{}, invalidRequest("%s", err)
 	}
+	now := s.nowMs()
+	if expiresAt < 0 {
+		return "", Token{}, invalidRequest("expires_at must not be negative")
+	}
+	if expiresAt > 0 && expiresAt <= now {
+		return "", Token{}, invalidRequest("expires_at must be in the future")
+	}
 	secret := make([]byte, 32)
 	if _, err := rand.Read(secret); err != nil {
 		return "", Token{}, err
@@ -205,7 +237,6 @@ func (s *Store) Create(ctx context.Context, name, managedBy, createdBy string, s
 		return "", Token{}, err
 	}
 	plaintext := Prefix + base64.RawURLEncoding.EncodeToString(secret)
-	now := time.Now().UTC().UnixMilli()
 	t := Token{
 		ID:        hex.EncodeToString(id),
 		Name:      name,
@@ -213,6 +244,7 @@ func (s *Store) Create(ctx context.Context, name, managedBy, createdBy string, s
 		Scopes:    normalized,
 		CreatedBy: strings.TrimSpace(createdBy),
 		CreatedAt: now,
+		ExpiresAt: expiresAt,
 		hash:      hashToken(plaintext),
 	}
 	if err := s.write(ctx, t, 0, now); err != nil {
@@ -233,6 +265,10 @@ func (s *Store) List(ctx context.Context) ([]Token, error) {
 		}
 		return rows[i].ID < rows[j].ID
 	})
+	now := s.nowMs()
+	for i := range rows {
+		rows[i].Expired = rows[i].ExpiredAt(now)
+	}
 	return rows, nil
 }
 
@@ -251,7 +287,7 @@ func (s *Store) Revoke(ctx context.Context, id string) error {
 	if t.Revoked() {
 		return nil
 	}
-	now := time.Now().UTC().UnixMilli()
+	now := s.nowMs()
 	t.RevokedAt = now
 	if err := s.write(ctx, t, t.updatedAt, now); err != nil {
 		return fmt.Errorf("svctoken: revoke: %w", err)
@@ -286,9 +322,10 @@ func (s *Store) RevokeAll(ctx context.Context) (int, error) {
 }
 
 // Verify resolves a presented plaintext to its live token. It returns ErrInvalid
-// for anything that is not one and ErrUnavailable when the store cannot answer;
-// neither lets a request through. A value of the wrong shape never reaches the
-// store, so anonymous traffic costs nothing here.
+// for anything that is not live (unknown, revoked, or expired) and
+// ErrUnavailable when the store cannot answer; neither lets a request through.
+// A value of the wrong shape never reaches the store, so anonymous traffic
+// costs nothing here.
 func (s *Store) Verify(ctx context.Context, plaintext string) (Token, error) {
 	if !ValidFormat(plaintext) {
 		return Token{}, ErrInvalid
@@ -297,7 +334,7 @@ func (s *Store) Verify(ctx context.Context, plaintext string) (Token, error) {
 	if err != nil {
 		return Token{}, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
-	tok, ok := match(rows, plaintext)
+	tok, ok := matchAt(rows, plaintext, s.nowMs())
 	if !ok {
 		return Token{}, ErrInvalid
 	}
@@ -313,7 +350,7 @@ func (s *Store) Verify(ctx context.Context, plaintext string) (Token, error) {
 // are never pruned, because a revocation has to survive whatever a concurrent
 // verify appended from a read taken before it.
 func (s *Store) noteUsed(ctx context.Context, tok Token) Token {
-	now := time.Now().UTC().UnixMilli()
+	now := s.nowMs()
 	interval := s.usedInterval.Milliseconds()
 	if now-tok.LastUsedAt < interval && interval > 0 {
 		return tok
@@ -344,14 +381,18 @@ func (s *Store) noteUsed(ctx context.Context, tok Token) Token {
 }
 
 // match is the pure selection step of Verify: a constant-time comparison
-// against every stored hash, refusing a revoked row.
+// against every stored hash, refusing revoked and expired rows.
 func match(rows []Token, plaintext string) (Token, bool) {
+	return matchAt(rows, plaintext, time.Now().UTC().UnixMilli())
+}
+
+func matchAt(rows []Token, plaintext string, now int64) (Token, bool) {
 	want := []byte(hashToken(plaintext))
 	for _, t := range rows {
 		if subtle.ConstantTimeCompare([]byte(t.hash), want) != 1 {
 			continue
 		}
-		if t.Revoked() {
+		if t.Revoked() || t.ExpiredAt(now) {
 			return Token{}, false
 		}
 		return t, true
@@ -375,11 +416,12 @@ func nextUpdatedAt(prior, now int64) int64 {
 
 func (s *Store) write(ctx context.Context, t Token, prior, now int64) error {
 	_, err := s.db.SQL().Exec(ctx,
-		`INSERT INTO service_tokens (token_id, tenant_id, name, managed_by, hash, scopes, created_by, created_at, last_used_at, revoked_at, updated_at)
-		 VALUES ($1, 'default', $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		`INSERT INTO service_tokens (token_id, tenant_id, name, managed_by, hash, scopes, created_by, created_at, last_used_at, expires_at, revoked_at, updated_at)
+		 VALUES ($1, 'default', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		t.ID, t.Name, t.ManagedBy, t.hash, strings.Join(t.Scopes, ","), t.CreatedBy,
 		dbutil.IntParam(t.CreatedAt), dbutil.IntParam(t.LastUsedAt),
-		dbutil.IntParam(t.RevokedAt), dbutil.IntParam(nextUpdatedAt(prior, now)))
+		dbutil.IntParam(t.ExpiresAt), dbutil.IntParam(t.RevokedAt),
+		dbutil.IntParam(nextUpdatedAt(prior, now)))
 	if err != nil {
 		return fmt.Errorf("%w: write: %w", ErrUnavailable, err)
 	}
@@ -395,6 +437,7 @@ type tokenRow struct {
 	CreatedBy  string `db:"created_by"`
 	CreatedAt  int64  `db:"created_at"`
 	LastUsedAt int64  `db:"last_used_at"`
+	ExpiresAt  int64  `db:"expires_at"`
 	RevokedAt  int64  `db:"revoked_at"`
 	UpdatedAt  int64  `db:"updated_at"`
 }
@@ -415,6 +458,7 @@ func (s *Store) read(ctx context.Context, where string, args ...any) ([]Token, e
 		        argMax(created_by, updated_at)   AS created_by,
 		        argMax(created_at, updated_at)   AS created_at,
 		        argMax(last_used_at, updated_at) AS last_used_at,
+		        argMax(expires_at, updated_at)   AS expires_at,
 		        MAX(revoked_at)                  AS revoked_at,
 		        MAX(updated_at)                  AS updated_at
 		 FROM service_tokens WHERE `+where+`
@@ -427,7 +471,8 @@ func (s *Store) read(ctx context.Context, where string, args ...any) ([]Token, e
 		out[i] = Token{
 			ID: r.ID, Name: r.Name, ManagedBy: r.ManagedBy,
 			Scopes: strings.Split(r.Scopes, ","), CreatedBy: r.CreatedBy,
-			CreatedAt: r.CreatedAt, LastUsedAt: r.LastUsedAt, RevokedAt: r.RevokedAt,
+			CreatedAt: r.CreatedAt, LastUsedAt: r.LastUsedAt,
+			ExpiresAt: r.ExpiresAt, RevokedAt: r.RevokedAt,
 			hash: r.Hash, updatedAt: r.UpdatedAt,
 		}
 	}

@@ -338,6 +338,9 @@ var renameAsideArtifacts = []struct {
 	{64, "metric_points", "metric_points_pre064"},
 	{65, "performance_issues", "performance_issues_pre065"},
 	{66, "webhooks", "webhooks_pre066"},
+	{68, "incidents", "incidents_pre068"},
+	{69, "mcp_tokens", "mcp_tokens_pre069"},
+	{70, "service_tokens", "service_tokens_pre070"},
 }
 
 // restoreRenameAsides reverses the rename-aside migrations that the ledger
@@ -481,12 +484,20 @@ func TestMigrationsUpgradePopulatedStore(t *testing.T) {
 	if _, err := db.Pool().Exec(ctx, "DELETE FROM _neutron_migrations WHERE version >= 48"); err != nil {
 		t.Fatalf("rewind ledger past 048: %v", err)
 	}
-	// Undo the rename-aside migrations above the rewind floor (064-066
+	// Undo the rename-aside migrations above the rewind floor (064-068
 	// today) per their documented recovery procedure, so the re-apply can
 	// run them again instead of aborting on their fail-closed retry. The
 	// re-apply then exercises them on populated tables as well.
 	if err := restoreRenameAsides(ctx, db); err != nil {
 		t.Fatalf("restore rename-aside artifacts: %v", err)
+	}
+	// A prior run's rename-aside artifact can still hold its own l9up-% marker
+	// rows (the cleanup at the end of this test deletes from the active table,
+	// not the aside); clear any restored markers before seeding fresh ones.
+	for _, ta := range l9AffectedTables {
+		if _, err := db.Pool().Exec(ctx, "DELETE FROM "+ta.table+" WHERE "+ta.keyCol+" LIKE 'l9up-%'"); err != nil {
+			t.Fatalf("clear restored markers in %s: %v", ta.table, err)
+		}
 	}
 	for _, name := range l9CreatedTables {
 		if _, err := db.Pool().Exec(ctx, "DROP TABLE IF EXISTS "+name); err != nil {

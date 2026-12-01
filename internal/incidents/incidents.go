@@ -8,9 +8,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/neutron-build/neutron/go/nucleus"
 
@@ -24,15 +27,45 @@ const (
 )
 
 // Incident timeline event kinds (O10, migration 051). The timeline is the
-// append-only record every incident action lands on; 'ack' comes from the
-// API, the rest from the alerting engine and notifier.
+// append-only record every incident action lands on; 'ack' and 'closed' come
+// from the API, the rest from the alerting engine and notifier.
 const (
 	EventOpened     = "opened"
 	EventRecovered  = "recovered"
 	EventNotified   = "notified"
 	EventSuppressed = "suppressed"
 	EventAck        = "ack"
+	EventClosed     = "closed"
 )
+
+// MaxAckNoteLen bounds the optional note attached to an incident
+// acknowledgement (UTF-8 bytes after trimming whitespace).
+const MaxAckNoteLen = 500
+
+var (
+	// ErrNotFound reports that no incident with the given id exists (or that
+	// the incident does not belong to the requested site).
+	ErrNotFound = errors.New("incident not found")
+	// ErrInvalidNote reports an acknowledgement note that exceeds MaxAckNoteLen
+	// or contains control characters. Error messages never echo the note text.
+	ErrInvalidNote = errors.New("invalid acknowledgement note")
+)
+
+// ValidateAckNote trims and validates an optional acknowledgement note.
+// Error messages never echo the caller's note text.
+func ValidateAckNote(note string) (string, error) {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return "", nil
+	}
+	if len(note) > MaxAckNoteLen {
+		return "", fmt.Errorf("%w: note must be at most %d bytes", ErrInvalidNote, MaxAckNoteLen)
+	}
+	if strings.IndexFunc(note, unicode.IsControl) >= 0 {
+		return "", fmt.Errorf("%w: note must not contain control characters", ErrInvalidNote)
+	}
+	return note, nil
+}
 
 type Incident struct {
 	IncidentID     string `json:"incident_id" db:"incident_id"`
@@ -46,8 +79,28 @@ type Incident struct {
 	EndedAt        int64  `json:"ended_at" db:"ended_at"`
 	AcknowledgedAt int64  `json:"acknowledged_at" db:"acknowledged_at"`
 	AcknowledgedBy string `json:"acknowledged_by" db:"acknowledged_by"`
+	AckNote        string `json:"ack_note,omitempty" db:"ack_note"`
+	ClosedBy       string `json:"closed_by" db:"closed_by"`
 	CreatedBy      string `json:"created_by" db:"created_by"`
 	UpdatedAt      int64  `json:"updated_at" db:"updated_at"`
+}
+
+// AckInput is the request passed to AckIncident across both HTTP and MCP.
+type AckInput struct {
+	IncidentID string
+	// SiteID, when non-empty, requires the incident to belong to this site;
+	// mismatches return ErrNotFound so site-scoped tokens cannot probe other sites.
+	SiteID string
+	Actor  string
+	Note   string
+}
+
+// AckResult is the outcome of AckIncident. AlreadyAcked distinguishes an
+// idempotent repeat from the initial acknowledgement; Incident always holds
+// the current persisted state.
+type AckResult struct {
+	Incident     Incident `json:"incident"`
+	AlreadyAcked bool     `json:"already_acked"`
 }
 
 // TimelineEvent is one entry of an incident's append-only timeline.
@@ -204,20 +257,97 @@ func (s *Service) CreateTx(ctx context.Context, sql *nucleus.SQLModel, in Create
 func (s *Service) Close(ctx context.Context, incidentID string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if strings.TrimSpace(incidentID) == "" {
+		return ErrNotFound
+	}
+	known, err := s.Get(ctx, incidentID)
+	if err != nil {
+		return err
+	}
+	if known == nil {
+		return fmt.Errorf("incident %s: %w", incidentID, ErrNotFound)
+	}
 	return s.CloseTx(ctx, s.db.SQL(), incidentID)
 }
 
-// CloseTx contributes a close to a transition transaction, preserving ack state.
+// CloseBy closes an incident and attributes the close to actor (user or token).
+// Unknown incident ids return ErrNotFound. Closing an already-closed incident
+// is idempotent: it preserves the original ended_at and closed_by and writes
+// no second timeline event.
+func (s *Service) CloseBy(ctx context.Context, incidentID, actor string) (Incident, error) {
+	if strings.TrimSpace(incidentID) == "" {
+		return Incident{}, ErrNotFound
+	}
+	var out Incident
+	err := s.Transaction(ctx, func(sql *nucleus.SQLModel) error {
+		known, err := s.Get(ctx, incidentID)
+		if err != nil {
+			return err
+		}
+		if known == nil {
+			return fmt.Errorf("incident %s: %w", incidentID, ErrNotFound)
+		}
+		if known.EndedAt != 0 {
+			out = *known
+			return nil
+		}
+		actor = strings.TrimSpace(actor)
+		if actor == "" {
+			actor = "unknown"
+		}
+		now := time.Now().UnixMilli()
+		if err := s.closeByTxAt(ctx, sql, incidentID, actor, now); err != nil {
+			return err
+		}
+		if err := s.RecordEventTx(ctx, sql, "closed-"+incidentID, incidentID, now, EventClosed, actor, "incident closed"); err != nil {
+			return err
+		}
+		out = *known
+		out.EndedAt = now
+		out.ClosedBy = actor
+		if known.UpdatedAt+1 > now {
+			out.UpdatedAt = known.UpdatedAt + 1
+		} else {
+			out.UpdatedAt = now
+		}
+		return nil
+	})
+	if err != nil {
+		return Incident{}, err
+	}
+	return out, nil
+}
+
+// CloseTx contributes a close to a transition transaction, preserving ack and
+// close-attribution state.
 func (s *Service) CloseTx(ctx context.Context, sql *nucleus.SQLModel, incidentID string) error {
 	now := dbutil.IntParam(time.Now().UnixMilli())
 	_, err := sql.Exec(ctx,
 		`INSERT INTO incidents (incident_id, tenant_id, site_id, title, description, severity,
-		 source, rule_id, started_at, ended_at, acknowledged_at, acknowledged_by, created_by, updated_at)
+		 source, rule_id, started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at)
 		 SELECT incident_id, tenant_id, site_id, title, description, severity,
-		        source, rule_id, started_at, $2, acknowledged_at, acknowledged_by, created_by,
+		        source, rule_id, started_at, $2, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by,
 		        GREATEST(CAST($2 AS BIGINT), updated_at + 1)
 		 FROM incidents WHERE incident_id = $1 ORDER BY updated_at DESC LIMIT 1`,
 		incidentID, now)
+	return err
+}
+
+// CloseByTx contributes an attributed close to a transition transaction,
+// preserving ack state.
+func (s *Service) CloseByTx(ctx context.Context, sql *nucleus.SQLModel, incidentID, actor string) error {
+	return s.closeByTxAt(ctx, sql, incidentID, actor, time.Now().UnixMilli())
+}
+
+func (s *Service) closeByTxAt(ctx context.Context, sql *nucleus.SQLModel, incidentID, actor string, now int64) error {
+	_, err := sql.Exec(ctx,
+		`INSERT INTO incidents (incident_id, tenant_id, site_id, title, description, severity,
+		 source, rule_id, started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at)
+		 SELECT incident_id, tenant_id, site_id, title, description, severity,
+		        source, rule_id, started_at, $2, acknowledged_at, acknowledged_by, ack_note, $3, created_by,
+		        GREATEST(CAST($2 AS BIGINT), updated_at + 1)
+		 FROM incidents WHERE incident_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+		incidentID, dbutil.IntParam(now), actor)
 	return err
 }
 
@@ -261,7 +391,7 @@ func (s *Service) ActiveByRule(ctx context.Context, ruleID string) ([]Incident, 
 // from under it before the answer came back.
 func (s *Service) activeWhere(ctx context.Context, whereFrag string, args ...any) ([]Incident, error) {
 	query := `SELECT incident_id, site_id, title, description, severity, source, rule_id,
-	                 started_at, ended_at, acknowledged_at, acknowledged_by, created_by, updated_at
+	                 started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at
 	          FROM (` + latestSelect(whereFrag) + `) AS latest
 	          WHERE ended_at = 0
 	          ORDER BY started_at DESC, incident_id ASC`
@@ -294,18 +424,20 @@ func latestSelect(whereFrag string) string {
 		whereFrag = "1 = 1"
 	}
 	return `SELECT incident_id,
-	               argMax(site_id, updated_at)     AS site_id,
-	               argMax(title, updated_at)       AS title,
-	               argMax(description, updated_at) AS description,
-	               argMax(severity, updated_at)    AS severity,
-	               argMax(source, updated_at)      AS source,
-	               argMax(rule_id, updated_at)     AS rule_id,
-	               argMax(started_at, updated_at)  AS started_at,
-	               argMax(ended_at, updated_at)    AS ended_at,
+	               argMax(site_id, updated_at)         AS site_id,
+	               argMax(title, updated_at)           AS title,
+	               argMax(description, updated_at)     AS description,
+	               argMax(severity, updated_at)        AS severity,
+	               argMax(source, updated_at)          AS source,
+	               argMax(rule_id, updated_at)         AS rule_id,
+	               argMax(started_at, updated_at)      AS started_at,
+	               argMax(ended_at, updated_at)        AS ended_at,
 	               argMax(acknowledged_at, updated_at) AS acknowledged_at,
 	               argMax(acknowledged_by, updated_at) AS acknowledged_by,
-	               argMax(created_by, updated_at)  AS created_by,
-	               MAX(updated_at)                 AS updated_at
+	               argMax(ack_note, updated_at)        AS ack_note,
+	               argMax(closed_by, updated_at)       AS closed_by,
+	               argMax(created_by, updated_at)      AS created_by,
+	               MAX(updated_at)                     AS updated_at
 	        FROM incidents WHERE ` + whereFrag + `
 	        GROUP BY incident_id`
 }
@@ -319,7 +451,7 @@ func latestSelect(whereFrag string) string {
 // wire, which defeats a BIGINT range comparison in SQL.
 func (s *Service) InRange(ctx context.Context, siteID string, from, to int64) ([]Incident, error) {
 	query := `SELECT incident_id, site_id, title, description, severity, source, rule_id,
-	                 started_at, ended_at, acknowledged_at, acknowledged_by, created_by, updated_at
+	                 started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at
 	          FROM (` + latestSelect("site_id = $1") + `) AS latest
 	          ORDER BY started_at DESC, incident_id ASC`
 	rows, err := nucleus.Query[Incident](ctx, s.db.SQL(), query, siteID)
@@ -351,7 +483,7 @@ func (s *Service) Active(ctx context.Context, siteID string) ([]Incident, error)
 func (s *Service) Get(ctx context.Context, incidentID string) (*Incident, error) {
 	rows, err := nucleus.Query[Incident](ctx, s.db.SQL(),
 		`SELECT incident_id, site_id, title, description, severity, source, rule_id,
-		         started_at, ended_at, acknowledged_at, acknowledged_by, created_by, updated_at
+		         started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at
 		 FROM (`+latestSelect("incident_id = $1")+`) AS latest`, incidentID)
 	if err != nil {
 		return nil, err
@@ -362,47 +494,85 @@ func (s *Service) Get(ctx context.Context, incidentID string) (*Incident, error)
 	return &rows[0], nil
 }
 
-// Ack records an acknowledgment on the incident (O10): the columns carry
-// the durable ack state (idempotent - a re-ack of an acknowledged incident
-// is a read, not a write), and the timeline row carries the human record
-// with actor and time. The version-rewriting insert follows Close's
-// pattern, ack columns and all, so nothing rides on a stale row.
+// Ack records an acknowledgment on the incident (O10) with no note.
 func (s *Service) Ack(ctx context.Context, incidentID, actor string) error {
-	return s.ack(ctx, incidentID, actor, nil)
+	_, err := s.ackIncident(ctx, AckInput{IncidentID: incidentID, Actor: actor}, nil)
+	return err
+}
+
+// AckIncident is the single service entry point for acknowledging an incident
+// across both HTTP and MCP. It validates the optional bounded note, records
+// actor/time/note atomically with the timeline event, returns ErrNotFound for
+// an unknown or foreign-site incident, and is idempotent on repeat calls
+// (returning the current state with AlreadyAcked=true and writing nothing).
+func (s *Service) AckIncident(ctx context.Context, in AckInput) (AckResult, error) {
+	return s.ackIncident(ctx, in, nil)
 }
 
 // ack's optional barrier lets regression tests interrupt the persistence seam.
 func (s *Service) ack(ctx context.Context, incidentID, actor string, beforeEvent func() error) error {
-	return s.Transaction(ctx, func(sql *nucleus.SQLModel) error {
-		known, err := s.Get(ctx, incidentID)
+	_, err := s.ackIncident(ctx, AckInput{IncidentID: incidentID, Actor: actor}, beforeEvent)
+	return err
+}
+
+func (s *Service) ackIncident(ctx context.Context, in AckInput, beforeEvent func() error) (AckResult, error) {
+	if strings.TrimSpace(in.IncidentID) == "" {
+		return AckResult{}, ErrNotFound
+	}
+	note, err := ValidateAckNote(in.Note)
+	if err != nil {
+		return AckResult{}, err
+	}
+	var out AckResult
+	err = s.Transaction(ctx, func(sql *nucleus.SQLModel) error {
+		known, err := s.Get(ctx, in.IncidentID)
 		if err != nil {
 			return err
 		}
-		if known == nil {
-			return fmt.Errorf("incident %s not found", incidentID)
+		if known == nil || (in.SiteID != "" && known.SiteID != in.SiteID) {
+			return fmt.Errorf("incident %s: %w", in.IncidentID, ErrNotFound)
 		}
 		at := known.AcknowledgedAt
+		actor := strings.TrimSpace(in.Actor)
+		detail := "incident acknowledged"
 		if at == 0 {
 			at = time.Now().UnixMilli()
 			if actor == "" {
 				actor = "unknown"
 			}
+			if note != "" {
+				detail = note
+			}
 			_, err := sql.Exec(ctx,
 				`INSERT INTO incidents (incident_id, tenant_id, site_id, title, description, severity,
-     source, rule_id, started_at, ended_at, acknowledged_at, acknowledged_by, created_by, updated_at)
+     source, rule_id, started_at, ended_at, acknowledged_at, acknowledged_by, ack_note, closed_by, created_by, updated_at)
      SELECT incident_id, tenant_id, site_id, title, description, severity,
-            source, rule_id, started_at, ended_at, $2, $3, created_by,
+            source, rule_id, started_at, ended_at, $2, $3, $4, closed_by, created_by,
             GREATEST(CAST($2 AS BIGINT), updated_at + 1)
      FROM incidents WHERE incident_id = $1 ORDER BY updated_at DESC LIMIT 1`,
-				incidentID, dbutil.IntParam(at), actor)
+				in.IncidentID, dbutil.IntParam(at), actor, note)
 			if err != nil {
 				return err
 			}
+			updated := *known
+			updated.AcknowledgedAt = at
+			updated.AcknowledgedBy = actor
+			updated.AckNote = note
+			if known.UpdatedAt+1 > at {
+				updated.UpdatedAt = known.UpdatedAt + 1
+			} else {
+				updated.UpdatedAt = at
+			}
+			out = AckResult{Incident: updated, AlreadyAcked: false}
 		} else {
 			actor = known.AcknowledgedBy
+			if known.AckNote != "" {
+				detail = known.AckNote
+			}
+			out = AckResult{Incident: *known, AlreadyAcked: true}
 			// Repair historical partially-committed acknowledgments using their
 			// original actor/time; successful legacy random-id events are retained.
-			timeline, err := s.Timeline(ctx, incidentID)
+			timeline, err := s.Timeline(ctx, in.IncidentID)
 			if err != nil {
 				return err
 			}
@@ -417,8 +587,12 @@ func (s *Service) ack(ctx context.Context, incidentID, actor string, beforeEvent
 				return err
 			}
 		}
-		return s.RecordEventTx(ctx, sql, "ack-"+incidentID, incidentID, at, EventAck, actor, "incident acknowledged")
+		return s.RecordEventTx(ctx, sql, "ack-"+in.IncidentID, in.IncidentID, at, EventAck, actor, detail)
 	})
+	if err != nil {
+		return AckResult{}, err
+	}
+	return out, nil
 }
 
 // RecordEventTx appends a stable event as part of its state transition. The

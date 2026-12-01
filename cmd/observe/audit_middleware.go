@@ -17,6 +17,21 @@ type auditRecorder interface {
 	Record(context.Context, audit.AuditEvent) error
 }
 
+type auditHintsCtxKey struct{}
+
+// auditHints lets a handler that writes its own domain-specific audit entry
+// (or suppresses a duplicate entry on an idempotent repeat) suppress the
+// generic post-response middleware record without skipping auth-denial logging.
+type auditHints struct {
+	Skip bool
+}
+
+func skipMiddlewareAudit(r *http.Request) {
+	if h, ok := r.Context().Value(auditHintsCtxKey{}).(*auditHints); ok && h != nil {
+		h.Skip = true
+	}
+}
+
 // auditSkipPrefixes are paths NOT written to the audit trail: the telemetry
 // firehose (high-volume, not admin actions), auth (login is recorded directly,
 // with the attempted username even on failure), and the audit endpoints
@@ -88,7 +103,12 @@ func auditMiddleware(store auditRecorder, parseActor parseActorFunc, logger *slo
 				return
 			}
 			rec := &auditStatusRecorder{ResponseWriter: w, status: http.StatusOK}
-			next.ServeHTTP(rec, r)
+			hints := &auditHints{}
+			reqWithHints := r.WithContext(context.WithValue(r.Context(), auditHintsCtxKey{}, hints))
+			next.ServeHTTP(rec, reqWithHints)
+			if hints.Skip {
+				return
+			}
 
 			actor, actorType := auditActor(r, parseActor)
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)

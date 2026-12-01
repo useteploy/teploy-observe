@@ -15,6 +15,8 @@ const COLORS: Record<string, { bg: string; text: string }> = {
   triggered: { bg: "rgba(239, 68, 68, 0.1)", text: "#ef4444" },
   enabled: { bg: "rgba(34, 197, 94, 0.1)", text: "#22c55e" },
   disabled: { bg: "rgba(161, 161, 170, 0.1)", text: "#a1a1aa" },
+  expired: { bg: "rgba(245, 158, 11, 0.1)", text: "#f59e0b" },
+  revoked: { bg: "rgba(161, 161, 170, 0.1)", text: "#a1a1aa" },
   error: { bg: "rgba(239, 68, 68, 0.1)", text: "#ef4444" },
   warning: { bg: "rgba(245, 158, 11, 0.1)", text: "#f59e0b" },
   info: { bg: "rgba(99, 102, 241, 0.1)", text: "#6366f1" },

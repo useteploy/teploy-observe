@@ -4,15 +4,47 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"io"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"github.com/useteploy/teploy-observe/internal/audit"
+	"github.com/useteploy/teploy-observe/internal/incidents"
 )
+
+type tokenCtxKey struct{}
+
+// TokenFromContext returns the verified MCP token for the current tool call.
+func TokenFromContext(ctx context.Context) (Token, bool) {
+	tok, ok := ctx.Value(tokenCtxKey{}).(Token)
+	return tok, ok
+}
+
+type auditCompletion struct {
+	siteID string
+	extra  map[string]any
+}
+
+type auditCompletionCtxKey struct{}
+
+func setAuditCompletion(ctx context.Context, siteID string, extra map[string]any) {
+	if c, ok := ctx.Value(auditCompletionCtxKey{}).(*auditCompletion); ok && c != nil {
+		if siteID != "" {
+			c.siteID = siteID
+		}
+		if len(extra) > 0 {
+			if c.extra == nil {
+				c.extra = make(map[string]any, len(extra))
+			}
+			for k, v := range extra {
+				c.extra[k] = v
+			}
+		}
+	}
+}
 
 // Hand-rolled JSON-RPC 2.0 over streamable HTTP (request/response only — GET
 // returns 405, no server push). Stateless: no sessions, every POST carries a
@@ -100,7 +132,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// A rejected credential is recorded with no actor: the trail has to
 		// show that something tried, and the presented token is never written
 		// down (it may be a valid secret for another instance).
-		h.record(r, Token{}, "auth", audit.ResultDenied, nil, "invalid or revoked token")
+		h.record(r, Token{}, "auth", audit.ResultDenied, nil, "invalid, expired, or revoked token", nil)
 		w.Header().Set("WWW-Authenticate", `Bearer realm="teploy-observe MCP"`)
 		http.Error(w, "unauthorized: create an MCP token in Settings > MCP and send it as a Bearer token", http.StatusUnauthorized)
 		return
@@ -176,7 +208,7 @@ func (h *Handler) dispatch(r *http.Request, req rpcRequest, tok Token) rpcRespon
 	case "tools/list":
 		visible := make([]map[string]interface{}, 0, len(h.tools))
 		for _, t := range h.tools {
-			if tok.ReadOnly() && !t.ReadOnly {
+			if !tok.AllowsTool(t) {
 				continue
 			}
 			visible = append(visible, map[string]interface{}{
@@ -208,6 +240,16 @@ func (h *Handler) dispatch(r *http.Request, req rpcRequest, tok Token) rpcRespon
 	return resp
 }
 
+func denialReason(tok Token, t Tool) string {
+	if t.RequiredScope != "" {
+		return fmt.Sprintf("token %q lacks required scope %s for %s", tok.Name, t.RequiredScope, t.Name)
+	}
+	if tok.HasScope(ScopeIncidentsRead) {
+		return fmt.Sprintf("token %q is scoped to %s; %s is not permitted", tok.Name, ScopeIncidentsRead, t.Name)
+	}
+	return fmt.Sprintf("token %q is read-only (role %s); %s requires role %s", tok.Name, tok.Role, t.Name, RoleEditor)
+}
+
 // callTool runs one tool and always returns an MCP tool result (tool-level
 // failures are isError results, not protocol errors). Every outcome —
 // permitted, denied, failed, unknown tool — is recorded.
@@ -216,29 +258,32 @@ func (h *Handler) callTool(r *http.Request, name string, args map[string]interfa
 		if t.Name != name {
 			continue
 		}
-		// Enforcement mirrors listing: a read-only token cannot call a
-		// mutating tool even if it guesses the name. Read -> viewer,
-		// mutation -> editor, per the Teploy RBAC contract.
-		if tok.ReadOnly() && !t.ReadOnly {
-			msg := fmt.Sprintf("token %q is read-only (role %s); %s requires role %s", tok.Name, tok.Role, name, RoleEditor)
-			if err := h.record(r, tok, name, audit.ResultDenied, args, msg); err != nil {
+		// Enforcement mirrors listing: a token without the required scope or
+		// role cannot call a tool even if it guesses the name.
+		if !tok.AllowsTool(t) {
+			msg := denialReason(tok, t)
+			if err := h.record(r, tok, name, audit.ResultDenied, args, msg, nil); err != nil {
 				return toolError("audit unavailable; tool denied")
 			}
 			return toolError(msg)
 		}
 		// Persist intent before allowing backend work. Completion is separately
 		// recorded, so a failed result append cannot look like a completed call.
-		if err := h.record(r, tok, name, "started", args, ""); err != nil {
+		if err := h.record(r, tok, name, "started", args, "", nil); err != nil {
 			return toolError("audit unavailable; tool was not executed")
 		}
-		out, err := t.Run(aiquery.WithPrincipal(r.Context(), "mcp:"+tok.ID), args)
+		completion := &auditCompletion{}
+		ctx := aiquery.WithPrincipal(r.Context(), "mcp:"+tok.ID)
+		ctx = context.WithValue(ctx, tokenCtxKey{}, tok)
+		ctx = context.WithValue(ctx, auditCompletionCtxKey{}, completion)
+		out, err := t.Run(ctx, args)
 		if err != nil {
-			if aerr := h.record(r, tok, name, audit.ResultFailure, args, err.Error()); aerr != nil {
+			if aerr := h.record(r, tok, name, audit.ResultFailure, args, err.Error(), completion); aerr != nil {
 				return toolError("audit completion unavailable; tool failed")
 			}
 			return toolError(err.Error())
 		}
-		if err := h.record(r, tok, name, audit.ResultSuccess, args, ""); err != nil {
+		if err := h.record(r, tok, name, audit.ResultSuccess, args, "", completion); err != nil {
 			return toolError("audit completion unavailable; tool executed but result withheld")
 		}
 		return map[string]interface{}{
@@ -246,7 +291,7 @@ func (h *Handler) callTool(r *http.Request, name string, args map[string]interfa
 		}
 	}
 	msg := fmt.Sprintf("unknown tool: %s", name)
-	if err := h.record(r, tok, name, audit.ResultFailure, args, msg); err != nil {
+	if err := h.record(r, tok, name, audit.ResultFailure, args, msg, nil); err != nil {
 		return toolError("audit unavailable; unknown tool")
 	}
 	return toolError(msg)
@@ -264,7 +309,7 @@ const maxAuditArg = 2000
 // tool=%s")`) and has no audit package at all, so its MCP calls leave no
 // durable trail. Recorded synchronously: a call that could not be audited is
 // worth failing loudly about, and audit.Record is a single insert.
-func (h *Handler) record(r *http.Request, tok Token, tool, result string, args map[string]interface{}, detail string) error {
+func (h *Handler) record(r *http.Request, tok Token, tool, result string, args map[string]interface{}, detail string, comp *auditCompletion) error {
 	if h.audit == nil {
 		slog.Error("MCP audit recorder unavailable")
 		return fmt.Errorf("MCP audit recorder is required")
@@ -275,12 +320,29 @@ func (h *Handler) record(r *http.Request, tok Token, tool, result string, args m
 		"token_name": tok.Name,
 		"token_role": tok.Role,
 	}
+	if len(tok.Scopes) > 0 {
+		meta["token_scopes"] = tok.Scopes
+	}
 	if detail != "" {
 		meta["detail"] = truncate(detail, maxAuditArg)
 	}
 	if len(args) > 0 {
 		safe := make(map[string]any, len(args))
 		for k, v := range args {
+			if tool == "observe_incident_ack" && k == "note" {
+				if s, ok := v.(string); ok {
+					if clean, err := incidents.ValidateAckNote(s); err == nil {
+						if clean != "" {
+							safe[k] = clean
+						}
+					} else {
+						safe["note_rejected"] = true
+					}
+				} else if v != nil {
+					safe["note_rejected"] = true
+				}
+				continue
+			}
 			if s, ok := v.(string); ok {
 				safe[k] = truncate(s, maxAuditArg)
 				continue
@@ -289,8 +351,16 @@ func (h *Handler) record(r *http.Request, tok Token, tool, result string, args m
 		}
 		meta["arguments"] = safe
 	}
+	if comp != nil {
+		for k, v := range comp.extra {
+			meta[k] = v
+		}
+	}
 
 	siteID, _ := args["site_id"].(string)
+	if siteID == "" && comp != nil {
+		siteID = comp.siteID
+	}
 	ip := ""
 	if h.clientIP != nil {
 		ip = h.clientIP(r)

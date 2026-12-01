@@ -2,10 +2,13 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"sort"
 	"strings"
+
+	"github.com/useteploy/teploy-observe/internal/aiquery"
+	"github.com/useteploy/teploy-observe/internal/incidents"
 )
 
 // Tool is one MCP tool. InputSchema is a JSON-Schema object; Run receives the
@@ -16,7 +19,24 @@ type Tool struct {
 	InputSchema map[string]interface{}
 	ReadOnly    bool
 	Destructive bool
-	Run         func(ctx context.Context, args map[string]interface{}) (string, error)
+	// RequiredScope, when non-empty, requires the MCP token to explicitly carry
+	// this scope. Neither viewer nor editor implies it.
+	RequiredScope string
+	// IncidentRead marks read tools accessible to an incidents:read-narrowed token.
+	IncidentRead bool
+	Run          func(ctx context.Context, args map[string]interface{}) (string, error)
+}
+
+// IncidentAckResult is the bounded JSON payload returned by observe_incident_ack.
+type IncidentAckResult struct {
+	IncidentID     string `json:"incident_id"`
+	SiteID         string `json:"site_id"`
+	Title          string `json:"title"`
+	Severity       string `json:"severity"`
+	AcknowledgedAt int64  `json:"acknowledged_at"`
+	AcknowledgedBy string `json:"acknowledged_by"`
+	AckNote        string `json:"ack_note,omitempty"`
+	AlreadyAcked   bool   `json:"already_acked"`
 }
 
 // Backend is what the tools need from Observe. Implemented in
@@ -50,9 +70,10 @@ type Backend interface {
 	// through the same allowlist gate a hand-written query goes through.
 	GenerateSQL(ctx context.Context, question, schemaCard string) (string, error)
 
-	// ActiveIncidents / IncidentsInRange wrap incidents.Service.
+	// ActiveIncidents / IncidentsInRange / AckIncident wrap incidents.Service.
 	ActiveIncidents(ctx context.Context, siteID string) (string, error)
 	IncidentsInRange(ctx context.Context, siteID string, from, to int64) (string, error)
+	AckIncident(ctx context.Context, incidentID, actor, note string) (IncidentAckResult, error)
 
 	// LiveStats reports how many visitors are active in the last `minutes`.
 	LiveStats(ctx context.Context, siteID string, minutes int) (string, error)
@@ -229,7 +250,8 @@ func Tools(b Backend) []Tool {
 				"from":    intProp("Range start, epoch milliseconds. Requires `to`."),
 				"to":      intProp("Range end, epoch milliseconds. Requires `from`."),
 			}),
-			ReadOnly: true,
+			ReadOnly:     true,
+			IncidentRead: true,
 			Run: func(ctx context.Context, args map[string]interface{}) (string, error) {
 				site := siteArg(args)
 				from, to := int64(intArg(args, "from", 0)), int64(intArg(args, "to", 0))
@@ -237,6 +259,58 @@ func Tools(b Backend) []Tool {
 					return b.IncidentsInRange(ctx, site, from, to)
 				}
 				return b.ActiveIncidents(ctx, site)
+			},
+		},
+		{
+			Name: "observe_incident_ack",
+			Description: "Acknowledge an incident. Requires the incidents:ack token scope (never implied by " +
+				"viewer, editor, or read scopes). Idempotent: acknowledging an already-acknowledged incident " +
+				"returns its current state without overwriting the original actor, time, or note.",
+			InputSchema: schema([]string{"incident_id"}, map[string]interface{}{
+				"incident_id": strProp("Incident id to acknowledge"),
+				"note":        strProp("Optional bounded acknowledgement note (max 500 bytes, printable single-line text)"),
+			}),
+			ReadOnly:      false,
+			Destructive:   false,
+			RequiredScope: ScopeIncidentsAck,
+			Run: func(ctx context.Context, args map[string]interface{}) (string, error) {
+				id, err := strArg(args, "incident_id")
+				if err != nil {
+					return "", err
+				}
+				var note string
+				if rawNote, ok := args["note"]; ok && rawNote != nil {
+					s, ok := rawNote.(string)
+					if !ok {
+						return "", fmt.Errorf("note must be a string")
+					}
+					note = s
+				}
+				cleanNote, err := incidents.ValidateAckNote(note)
+				if err != nil {
+					return "", err
+				}
+				tok, _ := TokenFromContext(ctx)
+				actor := TokenActor(tok)
+				res, err := b.AckIncident(ctx, id, actor, cleanNote)
+				if err != nil {
+					return "", err
+				}
+				extra := map[string]any{
+					"incident_id":     res.IncidentID,
+					"acknowledged_by": res.AcknowledgedBy,
+					"already_acked":   res.AlreadyAcked,
+					"repeat":          res.AlreadyAcked,
+				}
+				if !res.AlreadyAcked && res.AckNote != "" {
+					extra["note"] = res.AckNote
+				}
+				setAuditCompletion(ctx, res.SiteID, extra)
+				buf, err := json.MarshalIndent(res, "", "  ")
+				if err != nil {
+					return "", err
+				}
+				return string(buf), nil
 			},
 		},
 		{
