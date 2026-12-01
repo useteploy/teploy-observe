@@ -1339,7 +1339,7 @@ func main() {
 	r.Handle("DELETE /api/v1/service-tokens/{token_id}", jwtMW(requireAdmin(serviceTokensRevokeHandler(svcStore))))
 	(&serviceAPI{
 		tokens: svcStore, sites: siteSvc, keys: authSvc, shares: shareSvc,
-		webhooks: webhookSvc, alerts: alertSvc, audit: auditSvc,
+		webhooks: webhookSvc, alerts: alertSvc, incidents: incidentSvc, audit: auditSvc,
 		limit: ipRateLimitMW(ingest.NewRateLimiter(300, time.Minute, 600)),
 	}).register(r)
 	r.Handle("POST /api/v1/sites/{site_id}/adopt", jwtMW(requireAdmin(boundedRequestBody(64<<10)(adoptSiteHandler(siteSvc, auditSvc)))))

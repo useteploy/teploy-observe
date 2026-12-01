@@ -20,6 +20,7 @@ import (
 
 	"github.com/useteploy/teploy-observe/internal/audit"
 	"github.com/useteploy/teploy-observe/internal/auth"
+	"github.com/useteploy/teploy-observe/internal/incidents"
 	"github.com/useteploy/teploy-observe/internal/ingest"
 	"github.com/useteploy/teploy-observe/internal/nucleustest"
 	"github.com/useteploy/teploy-observe/internal/platform"
@@ -61,13 +62,15 @@ func (fakeAlerts) ListHistory(context.Context, string, int, int) ([]platform.Ale
 }
 
 type svcFixture struct {
-	mux     *http.ServeMux
-	tokens  *svctoken.Store
-	sites   *sites.SiteService
-	authSvc *auth.AuthService
-	hooks   *platform.WebhookService
-	audit   *captureAudit
-	manager string
+	mux       *http.ServeMux
+	db        *nucleus.Client
+	tokens    *svctoken.Store
+	sites     *sites.SiteService
+	authSvc   *auth.AuthService
+	hooks     *platform.WebhookService
+	incidents *incidents.Service
+	audit     *captureAudit
+	manager   string
 }
 
 func newSvcFixture(t *testing.T) *svcFixture {
@@ -83,18 +86,20 @@ func newSvcFixture(t *testing.T) *svcFixture {
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	f := &svcFixture{
-		mux:     http.NewServeMux(),
-		tokens:  svctoken.NewStore(db),
-		sites:   sites.NewSiteService(db),
-		authSvc: auth.NewAuthService(db, strings.Repeat("s", 40), logger),
-		hooks:   platform.NewWebhookService(db, logger),
-		audit:   &captureAudit{},
-		manager: "mgr-" + randHex(t),
+		mux:       http.NewServeMux(),
+		db:        db,
+		tokens:    svctoken.NewStore(db),
+		sites:     sites.NewSiteService(db),
+		authSvc:   auth.NewAuthService(db, strings.Repeat("s", 40), logger),
+		hooks:     platform.NewWebhookService(db, logger),
+		incidents: incidents.NewService(db),
+		audit:     &captureAudit{},
+		manager:   "mgr-" + randHex(t),
 	}
 	t.Cleanup(f.hooks.Shutdown)
 	(&serviceAPI{
 		tokens: f.tokens, sites: f.sites, keys: f.authSvc, shares: share.NewShareService(db),
-		webhooks: f.hooks, alerts: fakeAlerts{}, audit: f.audit,
+		webhooks: f.hooks, alerts: fakeAlerts{}, incidents: f.incidents, audit: f.audit,
 	}).register(f.mux)
 	return f
 }
@@ -152,12 +157,15 @@ func svcRoutes(siteID string) []svcRoute {
 		{http.MethodDelete, base + "/webhooks/missing", svctoken.ScopeWebhooksWrite, ``, http.StatusNotFound},
 		{http.MethodGet, base + "/alerts/rules", svctoken.ScopeAlertsRead, ``, http.StatusOK},
 		{http.MethodGet, base + "/alerts/history", svctoken.ScopeAlertsRead, ``, http.StatusOK},
+		{http.MethodGet, base + "/incidents", svctoken.ScopeIncidentsRead, ``, http.StatusOK},
+		{http.MethodPost, base + "/incidents/missing/ack", svctoken.ScopeIncidentsAck, `{}`, http.StatusNotFound},
 	}
 }
 
 var allScopes = []string{
 	svctoken.ScopeSitesCreate, svctoken.ScopeKeysMint, svctoken.ScopeShareMint,
 	svctoken.ScopeWebhooksWrite, svctoken.ScopeAlertsRead,
+	svctoken.ScopeIncidentsRead, svctoken.ScopeIncidentsAck,
 }
 
 // Every route, against a token holding each scope alone: only its own scope
@@ -655,7 +663,7 @@ func TestStoreFailuresAreCleanRetryableAnswers(t *testing.T) {
 	(&serviceAPI{
 		tokens: f.tokens, sites: f.sites, keys: auth.NewAuthService(closed, strings.Repeat("s", 40), logger),
 		shares: share.NewShareService(closed), webhooks: platform.NewWebhookService(closed, logger),
-		alerts: fakeAlerts{}, audit: f.audit,
+		alerts: fakeAlerts{}, incidents: incidents.NewService(closed), audit: f.audit,
 	}).register(mux)
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -667,6 +675,8 @@ func TestStoreFailuresAreCleanRetryableAnswers(t *testing.T) {
 	assert503("key mint", call(http.MethodPost, "/api/v1/service/sites/"+site+"/keys", `{"label":"a"}`))
 	assert503("share mint", call(http.MethodPost, "/api/v1/service/sites/"+site+"/share", `{}`))
 	assert503("webhook create", call(http.MethodPost, "/api/v1/service/sites/"+site+"/webhooks", `{"url":"https://example.com/x"}`))
+	assert503("incidents list", call(http.MethodGet, "/api/v1/service/sites/"+site+"/incidents", ``))
+	assert503("incident ack", call(http.MethodPost, "/api/v1/service/sites/"+site+"/incidents/any/ack", `{}`))
 
 	// A closed sites service fails ownership first, and createSite has none.
 	siteMux := http.NewServeMux()

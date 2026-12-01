@@ -17,6 +17,7 @@ import (
 
 	"github.com/useteploy/teploy-observe/internal/audit"
 	"github.com/useteploy/teploy-observe/internal/auth"
+	"github.com/useteploy/teploy-observe/internal/incidents"
 	"github.com/useteploy/teploy-observe/internal/ingest"
 	"github.com/useteploy/teploy-observe/internal/platform"
 	"github.com/useteploy/teploy-observe/internal/share"
@@ -63,13 +64,14 @@ type serviceAlerts interface {
 }
 
 type serviceAPI struct {
-	tokens   *svctoken.Store
-	sites    *sites.SiteService
-	keys     *auth.AuthService
-	shares   *share.ShareService
-	webhooks serviceWebhooks
-	alerts   serviceAlerts
-	audit    auditRecorder
+	tokens    *svctoken.Store
+	sites     *sites.SiteService
+	keys      *auth.AuthService
+	shares    *share.ShareService
+	webhooks  serviceWebhooks
+	alerts    serviceAlerts
+	incidents *incidents.Service
+	audit     auditRecorder
 	// limit bounds requests per client IP before anything else runs, so nobody can
 	// turn refused credentials into unbounded audit rows. Optional for tests.
 	limit func(http.Handler) http.Handler
@@ -105,6 +107,8 @@ func (a *serviceAPI) register(r routeHandler) {
 	route("DELETE /api/v1/service/sites/{site_id}/webhooks/{webhook_id}", svctoken.ScopeWebhooksWrite, a.deleteWebhook)
 	route("GET /api/v1/service/sites/{site_id}/alerts/rules", svctoken.ScopeAlertsRead, a.alertRules)
 	route("GET /api/v1/service/sites/{site_id}/alerts/history", svctoken.ScopeAlertsRead, a.alertHistory)
+	route("GET /api/v1/service/sites/{site_id}/incidents", svctoken.ScopeIncidentsRead, a.listIncidents)
+	route("POST /api/v1/service/sites/{site_id}/incidents/{incident_id}/ack", svctoken.ScopeIncidentsAck, a.ackIncident)
 }
 
 // guard is the whole authorization path, in order: credential, scope, site
@@ -133,10 +137,10 @@ func (a *serviceAPI) guard(pattern, scope string, next serviceHandler) http.Hand
 				return
 			}
 			if svctoken.ValidFormat(presented) {
-				_ = a.record(r, svctoken.Token{}, action, audit.ResultDenied, "invalid or revoked service token", nil)
+				_ = a.record(r, svctoken.Token{}, action, audit.ResultDenied, "invalid, expired, or revoked service token", nil)
 			}
 			w.Header().Set("WWW-Authenticate", "Bearer")
-			writeJSONError(w, http.StatusUnauthorized, "invalid or revoked service token")
+			writeJSONError(w, http.StatusUnauthorized, "invalid, expired, or revoked service token")
 			return
 		}
 		if !tok.Has(scope) {
@@ -440,6 +444,86 @@ func (a *serviceAPI) alertHistory(w http.ResponseWriter, r *http.Request, _ *ser
 	writeServiceJSON(w, http.StatusOK, history)
 }
 
+func serviceTokenActor(tok svctoken.Token) string {
+	if tok.Name != "" {
+		return fmt.Sprintf("service:%s (%s)", tok.ID, tok.Name)
+	}
+	return fmt.Sprintf(serviceKeyActorFmt, tok.ID)
+}
+
+func (a *serviceAPI) listIncidents(w http.ResponseWriter, r *http.Request, _ *serviceCall) {
+	siteID := r.PathValue("site_id")
+	fromStr := strings.TrimSpace(r.URL.Query().Get("from"))
+	toStr := strings.TrimSpace(r.URL.Query().Get("to"))
+	if (fromStr == "") != (toStr == "") {
+		writeJSONError(w, http.StatusBadRequest, "from and to must be provided together")
+		return
+	}
+	var (
+		list []incidents.Incident
+		err  error
+	)
+	if fromStr != "" && toStr != "" {
+		from, errFrom := strconv.ParseInt(fromStr, 10, 64)
+		to, errTo := strconv.ParseInt(toStr, 10, 64)
+		if errFrom != nil || errTo != nil || from > to {
+			writeJSONError(w, http.StatusBadRequest, "from and to must be valid epoch-millisecond integers with from <= to")
+			return
+		}
+		list, err = a.incidents.InRange(r.Context(), siteID, from, to)
+	} else {
+		list, err = a.incidents.Active(r.Context(), siteID)
+	}
+	if err != nil {
+		writeServiceUnavailable(w, "reading incidents failed; try again", err)
+		return
+	}
+	if list == nil {
+		list = []incidents.Incident{}
+	}
+	writeServiceJSON(w, http.StatusOK, list)
+}
+
+func (a *serviceAPI) ackIncident(w http.ResponseWriter, r *http.Request, call *serviceCall) {
+	id := strings.TrimSpace(r.PathValue("incident_id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "incident_id required")
+		return
+	}
+	var in struct {
+		Note string `json:"note"`
+	}
+	if err := decodeServiceBody(r, &in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	res, err := a.incidents.AckIncident(r.Context(), incidents.AckInput{
+		IncidentID: id,
+		SiteID:     r.PathValue("site_id"),
+		Actor:      serviceTokenActor(call.tok),
+		Note:       in.Note,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, incidents.ErrInvalidNote):
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, incidents.ErrNotFound):
+			writeJSONError(w, http.StatusNotFound, "incident not found")
+		default:
+			writeServiceUnavailable(w, "acknowledging the incident failed; try again", err)
+		}
+		return
+	}
+	call.minted["incident_id"] = res.Incident.IncidentID
+	call.minted["acknowledged_by"] = res.Incident.AcknowledgedBy
+	call.minted["already_acked"] = res.AlreadyAcked
+	call.minted["repeat"] = res.AlreadyAcked
+	if !res.AlreadyAcked && res.Incident.AckNote != "" {
+		call.minted["note"] = res.Incident.AckNote
+	}
+	writeServiceJSON(w, http.StatusOK, res)
+}
+
 // --- Token management API (admin only; the audit middleware records writes) ---
 
 // signedInAdmin is the gate every credential-management route here shares, on top
@@ -483,15 +567,21 @@ func serviceTokensCreateHandler(store *svctoken.Store) http.HandlerFunc {
 			return
 		}
 		var in struct {
-			Name      string   `json:"name"`
-			ManagedBy string   `json:"managed_by"`
-			Scopes    []string `json:"scopes"`
+			Name      string          `json:"name"`
+			ManagedBy string          `json:"managed_by"`
+			Scopes    []string        `json:"scopes"`
+			ExpiresAt json.RawMessage `json:"expires_at"`
 		}
 		if err := decodeServiceBody(r, &in); err != nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 			return
 		}
-		plaintext, tok, err := store.Create(r.Context(), in.Name, in.ManagedBy, createdBy, in.Scopes)
+		expiresAt, err := parseExpiresAt(in.ExpiresAt)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		plaintext, tok, err := store.CreateWithExpiry(r.Context(), in.Name, in.ManagedBy, createdBy, in.Scopes, expiresAt)
 		if err != nil {
 			if errors.Is(err, svctoken.ErrInvalidRequest) {
 				writeJSONError(w, http.StatusBadRequest, err.Error())
