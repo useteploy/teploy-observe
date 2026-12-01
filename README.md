@@ -603,7 +603,9 @@ so the direct role claim is available here and takes precedence over groups.
 | GET/PUT | `/api/v1/ai/config` | admin | Instance LLM provider / key. |
 | GET | `/api/v1/incidents` | any | List / filter incidents. |
 | POST | `/api/v1/incidents` | editor+ | Declare manual incident. |
-| POST | `/api/v1/incidents/{id}/close` | editor+ | Close. |
+| POST | `/api/v1/incidents/{id}/ack` | editor+ | Acknowledge incident (optional bounded `note`, idempotent, 404 on unknown id, audited). |
+| POST | `/api/v1/incidents/{id}/close` | editor+ | Close incident (records closing actor, 404 on unknown id, 204 on success). |
+| GET | `/api/v1/incidents/{id}/timeline` | any | Append-only incident timeline (`opened`, `ack`, `closed`, `recovered`, `notified`, `suppressed`). |
 | GET/POST/DELETE | `/api/v1/exports/scheduled` | admin | Scheduled SQL exports to S3. |
 | GET | `/api/v1/errors/issues/{id}/since?ts=&release=` | any / share token | Recovery read: issue status and event counts since a timestamp, by release. |
 | POST | `/api/v1/sites` | admin | Create site. |

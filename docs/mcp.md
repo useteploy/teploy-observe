@@ -52,7 +52,7 @@ public internet if the dashboard is not.
 
 ## Tools
 
-All seven v1 tools are read-only.
+Seven tools are read-only; `observe_incident_ack` is a separately granted write.
 
 | Tool | What it does |
 |---|---|
@@ -61,11 +61,19 @@ All seven v1 tools are read-only.
 | `observe_explain` | Return the plan for a statement without running it. |
 | `observe_ask` | Turn a plain-language question into SQL using Observe's own query assistant. Returns the SQL; run it with `observe_query`. |
 | `observe_list_incidents` | Open incidents for a site, or every incident overlapping a time range. |
+| `observe_incident_ack` | Acknowledge an incident with an optional bounded note (max 500 bytes, printable single-line text). Requires explicit `incidents:ack` scope. |
 | `observe_live_stats` | How many visitors are active right now. A count — there is no tool that returns who they are. |
 | `observe_list_flags` | A site's feature flags: key, type, enabled state, rollout percentage. |
 
 `observe_ask` needs the AI query assistant configured (**Settings → AI**); the
-other six work out of the box.
+other seven work out of the box (subject to token scopes).
+
+`observe_incident_ack` calls the same `incidents.Service.AckIncident` path as
+the HTTP acknowledgement endpoints. It records the token id and name as the
+actor (`mcp:<token_id> (<token_name>)`) and is idempotent: acknowledging an
+already-acknowledged incident returns its current state without overwriting the
+original actor, timestamp, or note, and marks the completion audit entry with
+`"repeat": true`.
 
 Every tool wraps a service method the dashboard already calls. None of them
 holds state of its own or reaches around the service layer, so an answer an
@@ -141,21 +149,36 @@ for everyone in order to serve one caller. That is the reversal condition; it is
 recorded here and in `internal/mcp/allowlist.go` so a future change has to argue
 with it rather than around it.
 
-## Roles
+## Roles, scopes, and expiry
 
 MCP tokens carry the canonical Teploy roles (see the RBAC contract):
 
-- **viewer** — read tools only. The default.
-- **editor** — may also call mutating tools. None ship in v1; the role exists so
-  the second pass (create/close incident, evaluate flag) lands on a gate that is
-  already enforced and already tested.
+- **viewer** — aggregate read tools only. The default.
+- **editor** — may also call generic mutating tools when added.
+
+Optional explicit scopes refine what a token can call:
+
+- **`incidents:ack`** — grants `observe_incident_ack`. Never implied by
+  `viewer`, `editor`, empty scopes, or `incidents:read`. A token without
+  `incidents:ack` does not see `observe_incident_ack` in `tools/list` and is
+  refused if it calls the tool by name.
+- **`incidents:read`** — narrows reads to `observe_list_incidents` only,
+  hiding and refusing SQL, live stats, and feature flag tools. Tokens minted
+  without scopes keep all seven aggregate read tools unchanged.
 
 `admin` is deliberately not mintable: MCP has no configuration or credential
 surface, and a token that cannot be granted admin cannot be tricked into using
 it. Minting and revoking tokens is itself admin work and happens in the
-dashboard, never over MCP.
+dashboard (`POST /api/v1/mcp/tokens`), never over MCP.
 
-A read-only token does not merely have mutating tools hidden from
+**Expiry.** `POST /api/v1/mcp/tokens` and **Settings → MCP** accept an optional
+future `expires_at` (epoch milliseconds or RFC3339 timestamp). Expired tokens
+are rejected with `401` on every MCP request and audited under `mcp.auth` as
+`denied`. Existing tokens without an expiry (`expires_at: 0`) keep working.
+`GET /api/v1/mcp/tokens` and the Settings UI show each token's expiry and an
+`expired` indicator.
+
+A token without permission does not merely have tools hidden from
 `tools/list` — calling one by name is refused before the backend is reached.
 
 ## Audit

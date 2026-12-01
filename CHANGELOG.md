@@ -4,6 +4,31 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+### Added
+
+- **Incident acknowledgement (`incidents:ack`)**: separately granted write scope
+  for both MCP (`tpo_`) and service (`obs_svc_`) tokens, never implied by
+  existing roles or read scopes. Adds the `observe_incident_ack` MCP tool and
+  `POST /api/v1/service/sites/{site_id}/incidents/{incident_id}/ack` plus
+  bounded-note support on `POST /api/v1/incidents/{incident_id}/ack`, all routed
+  through one `incidents.Service.AckIncident` function. Records actor (user, or
+  token id and name) and time, is idempotent, and is audited in the
+  tamper-evident trail.
+- **`incidents:read` scope**: service tokens (`GET /api/v1/service/sites/{site_id}/incidents`)
+  and narrowed MCP tokens can read incidents without wider read scopes; existing
+  tokens keep their exact prior access.
+- **Token expiry**: optional `expires_at` when minting MCP and service tokens
+  (HTTP API and Settings UI). Expired tokens are rejected on every HTTP and MCP
+  request and labeled `expired` in token lists; existing tokens have no expiry
+  and keep working.
+
+### Fixed
+
+- **Manual incident close attribution and 404**: `POST /api/v1/incidents/{incident_id}/close`
+  now records the closing actor (`closed_by` and a `closed` timeline event) and
+  returns `404` for an unknown incident id instead of `204`, while keeping `204`
+  on successful close.
+
 ### Security
 
 - **Login return**: `/login?next=...` could send a browser to another site after

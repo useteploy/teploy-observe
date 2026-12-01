@@ -53,13 +53,19 @@ Settings > Service Tokens, or as an admin:
 
 ```
 POST /api/v1/service-tokens
-{"name": "teploy-dash", "managed_by": "teploy-dash", "scopes": ["sites:create", "keys:mint"]}
+{"name": "teploy-dash", "managed_by": "teploy-dash", "scopes": ["sites:create", "keys:mint"], "expires_at": 1800000000000}
 -> 201 {"token": "obs_svc_...", "record": {"id": "...", "name": "...", "managed_by": "...",
-        "scopes": [...], "created_by": "...", "created_at": 0, "last_used_at": 0, "revoked_at": 0}}
+        "scopes": [...], "created_by": "...", "created_at": 0, "last_used_at": 0,
+        "expires_at": 1800000000000, "expired": false, "revoked_at": 0}}
 
 GET    /api/v1/service-tokens              -> 200 [record, ...]
 DELETE /api/v1/service-tokens/{token_id}   -> 200 {"ok": true}
 ```
+
+`expires_at` is optional (epoch milliseconds or RFC3339 timestamp; must be in
+the future when set). Omit it for a token that does not expire; existing tokens
+have `expires_at: 0` and keep working. Expired tokens are rejected with `401` on
+every request and listed with `"expired": true` in both the API and Settings UI.
 
 A product can link an admin to the filled-in form with
 `/settings?tab=service-tokens&name=teploy-dash&scopes=sites:create,keys:mint`. Unknown
@@ -75,6 +81,8 @@ signed-in admin, even during the first-run grace period, when other routes are o
 | `share:mint` | `POST /api/v1/service/sites/{site_id}/share` |
 | `webhooks:write` | `POST` and `DELETE /api/v1/service/sites/{site_id}/webhooks[/{webhook_id}]` |
 | `alerts:read` | `GET /api/v1/service/sites/{site_id}/alerts/rules`, `.../alerts/history` |
+| `incidents:read` | `GET /api/v1/service/sites/{site_id}/incidents` (active, or `?from=&to=`) |
+| `incidents:ack` | `POST /api/v1/service/sites/{site_id}/incidents/{incident_id}/ack` (separately granted write) |
 
 ### The boundary
 
@@ -146,9 +154,9 @@ unknown field is a 400. Errors are `{"error": "..."}`.
 
 | Status | Meaning |
 |---|---|
-| 401 | missing, invalid or revoked token |
+| 401 | missing, invalid, expired or revoked token |
 | 403 | token lacks the scope |
-| 404 | site not found or not this manager's |
+| 404 | site or incident not found, or site is not this manager's |
 | 429 + `Retry-After` | over the per-IP request limit |
 | 503 + `Retry-After` | store or audit unavailable; retry. Not a verdict on the token |
 
@@ -199,7 +207,22 @@ DELETE /api/v1/service/sites/{site_id}/webhooks/{webhook_id}
 
 GET /api/v1/service/sites/{site_id}/alerts/rules           -> 200 [rule, ...]
 GET /api/v1/service/sites/{site_id}/alerts/history?limit=  -> 200 [entry, ...]
+
+GET  /api/v1/service/sites/{site_id}/incidents             -> 200 [incident, ...]
+GET  /api/v1/service/sites/{site_id}/incidents?from=&to=   -> 200 [incident, ...]
+POST /api/v1/service/sites/{site_id}/incidents/{incident_id}/ack
+{"note": "investigating deploy #42"}
+-> 200 {"incident": {...}, "already_acked": false}
+-> 404 {"error": "incident not found"}
 ```
+
+`incidents:read` allows reading incidents for the token's managed sites and
+nothing else. `incidents:ack` is a separately granted write (never implied by
+`incidents:read` or any other scope). The optional `note` is bounded to 500
+bytes of printable single-line text. Acknowledgement records the token id and
+name (`service:<token_id> (<token_name>)`) and is idempotent: a repeat ack
+returns the current state with `"already_acked": true` and marks the audit
+record with `"repeat": true`.
 
 `ttl_days` defaults to 30 and accepts up to 3650. History `limit` defaults to 20 and
 caps at 200. Webhook destinations are checked the same way as admin-created ones: a
