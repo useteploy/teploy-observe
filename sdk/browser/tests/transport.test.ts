@@ -181,7 +181,7 @@ test("oversize event is rejected at admission with a visible counter", async () 
   assert.equal(server.requests.length, 0, "never sent");
 });
 
-test("pagehide: keepalive flush + honest undelivered snapshot", async () => {
+test("pagehide: keepalive flush + honest undelivered snapshot", async (t) => {
   const listeners = new Map<string, () => void>();
   const windowStub = {
     setInterval: () => 1,
@@ -208,11 +208,10 @@ test("pagehide: keepalive flush + honest undelivered snapshot", async () => {
     const pagehide = listeners.get("pagehide");
     assert.ok(pagehide, "pagehide listener registered");
     pagehide!();
-    await sleep(50); // let the keepalive flush settle
+    await t.waitFor(() => assert.equal(getStats()?.deliveredEvents, 3));
 
     const stats = getStats()!;
     assert.equal(stats.undeliveredAtUnload, 3, "snapshot taken before the flush attempt");
-    assert.equal(stats.deliveredEvents, 3, "keepalive flush delivered the queue");
     assert.ok(errors.some((e) => e.message.includes("undelivered")), "snapshot reported via onError");
   } finally {
     delete (globalThis as any).window;

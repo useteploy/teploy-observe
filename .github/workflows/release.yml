@@ -78,12 +78,14 @@ jobs:
   npm-browser:
     if: startsWith(github.ref, 'refs/tags/sdk-browser-')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
       - name: Build
         working-directory: sdk/browser
         run: |
@@ -94,18 +96,18 @@ jobs:
       - name: Publish
         working-directory: sdk/browser
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   npm-sentry-shim:
     if: startsWith(github.ref, 'refs/tags/sdk-sentry-shim-')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          registry-url: 'https://registry.npmjs.org'
+          node-version: '24'
       - name: Build
         working-directory: sdk/sentry-shim
         run: |
@@ -116,12 +118,13 @@ jobs:
       - name: Publish
         working-directory: sdk/sentry-shim
         run: npm publish --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   pypi:
     if: startsWith(github.ref, 'refs/tags/sdk-python-')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -139,5 +142,4 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          password: ${{ secrets.PYPI_TOKEN }}
           packages-dir: sdk/python/dist/
