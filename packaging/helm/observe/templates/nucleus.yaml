@@ -40,6 +40,9 @@ spec:
           imagePullPolicy: {{ .Values.nucleus.image.pullPolicy }}
           args:
             - start
+            # args replace the image CMD, including its bind address.
+            - --host
+            - "0.0.0.0"
             - --port
             - {{ .Values.nucleus.port | quote }}
             - --cluster-port

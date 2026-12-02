@@ -74,14 +74,16 @@ nucleus:
   # that enforces NetworkPolicy (Calico, Cilium, ...); otherwise it is ignored.
   networkPolicy:
     enabled: true
-  # Not verified for the Nucleus image (user/path layout unknown here), so the
-  # root filesystem is left writable and the user is the image default.
+  # Leave the root filesystem writable and use the image default user.
   # Dropped capabilities and no privilege escalation still apply.
   securityContext:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: false
     capabilities: { drop: [ALL] }
-  podSecurityContext: {}
+  # The Nucleus image runs as UID/GID 10001 and must write to its PVC.
+  podSecurityContext:
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
   podAnnotations: {}
   nodeSelector: {}
   tolerations: []

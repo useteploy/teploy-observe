@@ -1,8 +1,7 @@
 name: Helm chart
 
-# Lints and renders packaging/helm/observe and validates the rendered manifests
-# against the Kubernetes API schemas. Separate from ci.yml on purpose; only runs
-# when the chart (or this workflow) changes.
+# Validates the manifests and rehearses the populated application upgrade
+# when the chart or this workflow changes.
 
 on:
   push:
@@ -80,3 +79,27 @@ jobs:
           if awk '/kind: Ingress/,/^---/' /tmp/all.yaml | grep -q 'obs-observe-nucleus'; then
             echo "an Ingress references Nucleus" >&2; exit 1
           fi
+
+  populated-upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # The rehearsal extracts the exact historical chart commit.
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.2
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.30.8
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+          cache: false
+      - name: Install kind
+        run: |
+          go install sigs.k8s.io/kind@v0.26.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Rehearse populated Observe 0.2.2 to 0.2.3 upgrade
+        run: packaging/helm/observe/ci/upgrade-rehearsal.sh
