@@ -4,6 +4,8 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+## v0.2.3 — 2026-12-01
+
 ### Added
 
 - **Incident acknowledgement (`incidents:ack`)**: separately granted write scope
