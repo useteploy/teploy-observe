@@ -20,6 +20,9 @@ if [ "${1:-}" = --probe ]; then
     cmp "$state" "$snapshot/floor"
   }
   reject single 'manifest.mldsa65.sig'
+  reject mldsa-only 'manifest.ed25519.sig'
+  reject bad-ed25519 'invalid Ed25519 manifest signature'
+  reject bad-mldsa 'invalid ML-DSA-65 manifest signature'
   reject downgrade 'version or policy downgrade'
   reject policy 'invalid staging manifest scope'
   exit 0

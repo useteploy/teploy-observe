@@ -638,6 +638,9 @@ func main() {
 	if fixture == os.Getenv("ACCEPT_FIXTURE") { return }
 	switch fixture {
 	case "single": fmt.Fprintln(os.Stderr, "manifest.mldsa65.sig")
+	case "mldsa-only": fmt.Fprintln(os.Stderr, "manifest.ed25519.sig")
+	case "bad-ed25519": fmt.Fprintln(os.Stderr, "invalid Ed25519 manifest signature")
+	case "bad-mldsa": fmt.Fprintln(os.Stderr, "invalid ML-DSA-65 manifest signature")
 	case "downgrade": fmt.Fprintln(os.Stderr, "version or policy downgrade")
 	case "policy": fmt.Fprintln(os.Stderr, "invalid staging manifest scope")
 	}
@@ -676,7 +679,7 @@ func main() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, accepted := range []string{"single", "downgrade", "policy", ""} {
+	for _, accepted := range []string{"single", "mldsa-only", "bad-ed25519", "bad-mldsa", "downgrade", "policy", ""} {
 		t.Run(fmt.Sprintf("accept_%s", accepted), func(t *testing.T) {
 			cmd := exec.Command("sh", harness, "--probe", "floor.json", "http://127.0.0.1:18080/healthz")
 			cmd.Dir = dir
@@ -762,6 +765,9 @@ func TestPilotEmitFixture(t *testing.T) {
 		{"bootstrap", "2.0.0", "initial", 1},
 		{"upgrade", "2.1.0", "candidate", 2},
 		{"single", "2.2.0", "next", 3},
+		{"mldsa-only", "2.2.0", "next", 3},
+		{"bad-ed25519", "2.2.0", "next", 3},
+		{"bad-mldsa", "2.2.0", "next", 3},
 		{"downgrade", "2.0.0", "initial", 4},
 		{"policy", "2.2.0", "next", 4},
 		{"expired", "2.2.0", "next", 4},
@@ -786,9 +792,14 @@ func TestPilotEmitFixture(t *testing.T) {
 			Filename: filepath.Base(filename), ArchiveSHA256: Digest(gatedArchive),
 			ExecutableSHA256: digest, PolicyVersion: PilotPolicy,
 		}))
-		tests[0].version, tests[1].version, tests[2].version, tests[4].version = version, version, version, version
-		tests[3].version = "0.0.0"
-		tests = tests[:5]
+		for i := range tests {
+			if tests[i].label == "downgrade" {
+				tests[i].version = "0.0.0"
+			} else {
+				tests[i].version = version
+			}
+		}
+		tests = tests[:len(tests)-1]
 	}
 	for _, test := range tests {
 		release := filepath.Join(dir, "releases", test.label)
@@ -825,8 +836,23 @@ func TestPilotEmitFixture(t *testing.T) {
 		raw := marshalFixture(t, m)
 		ed, pq := signFixture(t, f, raw, ManifestContext)
 		writeFixture(t, filepath.Join(release, PilotManifestFile), raw)
-		writeFixture(t, filepath.Join(release, PilotEdSignature), ed)
-		if test.label != "single" {
+		switch test.label {
+		case "single":
+			writeFixture(t, filepath.Join(release, PilotEdSignature), ed)
+		case "mldsa-only":
+			writeFixture(t, filepath.Join(release, PilotPQSignature), pq)
+		case "bad-ed25519":
+			badEd := bytes.Clone(ed)
+			badEd[len(badEd)-1] ^= 1
+			writeFixture(t, filepath.Join(release, PilotEdSignature), badEd)
+			writeFixture(t, filepath.Join(release, PilotPQSignature), pq)
+		case "bad-mldsa":
+			badPQ := bytes.Clone(pq)
+			badPQ[len(badPQ)-1] ^= 1
+			writeFixture(t, filepath.Join(release, PilotEdSignature), ed)
+			writeFixture(t, filepath.Join(release, PilotPQSignature), badPQ)
+		default:
+			writeFixture(t, filepath.Join(release, PilotEdSignature), ed)
 			writeFixture(t, filepath.Join(release, PilotPQSignature), pq)
 		}
 	}

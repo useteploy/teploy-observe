@@ -260,6 +260,39 @@ func TestPilotRecoveryRejectsDefaultServiceForCustomUnit(t *testing.T) {
 	}
 }
 
+func TestPilotBadHealthURLFailsBeforeStoppingServiceOrJournaling(t *testing.T) {
+	wrongVersion := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","version":"9.9.9"}`)
+	}))
+	defer wrongVersion.Close()
+	notFound := httptest.NewServer(http.NotFoundHandler())
+	defer notFound.Close()
+	for _, tc := range []struct {
+		name string
+		url  string
+	}{
+		{"wrong_version", wrongVersion.URL},
+		{"not_found", notFound.URL},
+		{"unreachable", "http://127.0.0.1:1/healthz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, before, after, candidate := stateFixture(t)
+			service := &pilotTestService{}
+			err := p.transact(context.Background(), before, after, candidate, service, tc.url)
+			if err == nil || !strings.Contains(err.Error(), "health URL preflight failed") {
+				t.Fatalf("expected health preflight failure for %s, got %v", tc.name, err)
+			}
+			if service.stops != 0 || service.starts != 0 {
+				t.Fatalf("service was touched despite bad health URL: %+v", service)
+			}
+			if _, err := os.Stat(filepath.Join(p.dir, "journal.json")); !os.IsNotExist(err) {
+				t.Fatalf("journal was created despite failed health preflight: %v", err)
+			}
+			assertPilotState(t, p, before)
+		})
+	}
+}
+
 func TestPilotPrunesBackupsAfterCrashRecoveryAndRollback(t *testing.T) {
 	p, first, second, candidate := stateFixture(t)
 	ctx := context.Background()

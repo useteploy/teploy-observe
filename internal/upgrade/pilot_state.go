@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -438,6 +439,46 @@ func startPilotService(ctx context.Context, manager ServiceManager, healthURL, v
 	return WaitForVersionHealth(ctx, healthURL, v, 60*time.Second)
 }
 
+func verifyPilotHealthOnce(ctx context.Context, healthURL string, expected Version) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("health endpoint redirect rejected")
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("health endpoint returned %s", resp.Status)
+	}
+	var body struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
+		return err
+	}
+	if body.Status != "ok" {
+		return fmt.Errorf("health endpoint status %q", body.Status)
+	}
+	actual, err := ParseVersion(body.Version)
+	if err != nil {
+		return fmt.Errorf("health endpoint version %q: %w", body.Version, err)
+	}
+	if Compare(actual, expected) != 0 {
+		return fmt.Errorf("health endpoint reports version %q, expected %s", body.Version, expected)
+	}
+	return nil
+}
+
 func (p *Pilot) transact(ctx context.Context, f, next pilotFloor, candidate string, manager ServiceManager, healthURL string) error {
 	current := p.Config.BinaryPath
 	stage, err := stageBinary(current, candidate)
@@ -459,6 +500,13 @@ func (p *Pilot) transact(ctx context.Context, f, next pilotFloor, candidate stri
 		}
 		if err := service.VerifyExecutable(ctx, current); err != nil {
 			return err
+		}
+		installedVer, err := parsePilotVersion(f.InstalledVersion)
+		if err != nil {
+			return fmt.Errorf("invalid installed version for health preflight: %w", err)
+		}
+		if err := verifyPilotHealthOnce(ctx, healthURL, installedVer); err != nil {
+			return fmt.Errorf("staging health URL preflight failed before stopping service: %w", err)
 		}
 		journal.Unit, journal.HealthURL = service.pilotUnit(), healthURL
 	}
