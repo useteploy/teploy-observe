@@ -11,20 +11,6 @@ them directly to Observe's ingest endpoints.
 npm install @teploy/observe-sentry-shim
 ```
 
-<!-- not-yet-published: delete this block once @teploy/observe-sentry-shim is on npm -->
-> **Not yet published to npm.** Until it is, `npm install @teploy/observe-sentry-shim` fails
-> with a 404, and a package of that name that appears on npm before this note
-> is removed is not from this project. Build it from this repository instead:
->
-> ```sh
-> git clone https://github.com/useteploy/teploy-observe
-> cd teploy-observe/sdk/sentry-shim
-> npm ci && npm run build && npm pack
-> # then, in your project:
-> npm install /path/to/teploy-observe/sdk/sentry-shim/teploy-observe-sentry-shim-0.1.0.tgz
-> ```
-<!-- /not-yet-published -->
-
 ## Use
 
 Swap your import. Existing call sites keep working.
