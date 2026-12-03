@@ -53,7 +53,7 @@ services:
     # docs/operations/hardening.md before changing this.
     volumes:
       - nucleus_data:/data
-    command: ["start", "--port", "5432", "--cluster-port", "5433", "--data", "/data", "--max-memory", "512"]
+    command: ["start", "--host", "0.0.0.0", "--port", "5432", "--cluster-port", "5433", "--data", "/data", "--max-memory", "512"]
     environment:
       NUCLEUS_ALLOW_INSECURE_CLUSTER: "1"
       NUCLEUS_ALLOW_INSECURE_REPLICATION: "1"
