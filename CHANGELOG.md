@@ -4,6 +4,15 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+### Changed
+
+- **Helm chart 0.2.3**: bumps `version` and `appVersion` to `0.2.3` while keeping
+  `nucleus.image.tag` pinned at `v1.3.0`. Passes `--host 0.0.0.0` explicitly to
+  Nucleus (overriding `args` previously dropped the image CMD's bind address),
+  sets `nucleus.podSecurityContext.fsGroup: 10001` (`OnRootMismatch`), and adds
+  a live populated `kind` upgrade rehearsal (`0.2.2 → 0.2.3`) in
+  `.github/workflows/helm.yml`.
+
 ## v0.2.3 — 2026-12-01
 
 ### Added
