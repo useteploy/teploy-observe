@@ -38,6 +38,37 @@ development build cannot be compared). It takes an upgrade lock, refuses to
 downgrade (`refusing downgrade X -> Y`) or reinstall the same version, and
 requires the service to be active.
 
+## ML-DSA direct installer pilot
+
+For a staged release, generate an ML-DSA-65 key on a trusted signing machine
+with OpenSSL 3.5 or newer. Keep the private key offline. Verify the build and
+its checksum manifest on that machine before signing the exact published
+`checksums.txt` bytes.
+
+```sh
+umask 077
+openssl genpkey -algorithm ML-DSA-65 -out observe-release-private.pem
+openssl pkey -in observe-release-private.pem -pubout -out observe-release-public.pem
+openssl pkeyutl -sign -inkey observe-release-private.pem \
+  -pkeyopt context-string:teploy-observe-release-v1 \
+  -in checksums.txt -out checksums.txt.mldsa65.sig
+```
+
+Generate the key once per trust epoch. Publish the detached signature alongside
+the existing checksum manifest and Ed25519 signature. Provision the public key
+and a trusted copy of the installer independently of the release download,
+then supply an exact version and the local public key path:
+
+```sh
+OBSERVE_VERSION=v1.2.3 OBSERVE_MLDSA_PUBLIC_KEY=/trusted/observe-release-public.pem sh ./install.sh
+```
+
+With the public key path set, the installer requires both signatures and
+rejects a missing or invalid ML-DSA signature before downloading the archive.
+Keep using the provisioned installer and explicit version for this pilot.
+`observe upgrade` still uses the existing Ed25519 trust path. The pilot does
+not provide automatic key rotation or enforce a minimum release version.
+
 ## What `observe upgrade` does (internal/upgrade/upgrade.go)
 
 1. Downloads `checksums.txt` and `checksums.txt.sig` for the target release,
