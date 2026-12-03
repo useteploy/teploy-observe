@@ -5,7 +5,7 @@
 set -eu
 
 OBSERVE_VERSION="${OBSERVE_VERSION:-latest}"
-OBSERVE_MLDSA_PUBLIC_KEY="${OBSERVE_MLDSA_PUBLIC_KEY:-}"
+OBSERVE_CHANNEL="${OBSERVE_CHANNEL:-legacy}"
 OBSERVE_PREFIX="${OBSERVE_PREFIX:-/usr/local/bin}"
 OBSERVE_NO_SERVICE="${OBSERVE_NO_SERVICE:-}"
 OBSERVE_HEALTH_URL="${OBSERVE_HEALTH_URL:-http://127.0.0.1:3000/healthz}"
@@ -47,9 +47,6 @@ detect() {
 }
 
 resolve_release() {
-  if [ -n "$OBSERVE_MLDSA_PUBLIC_KEY" ] && [ "$OBSERVE_VERSION" = latest ]; then
-    die "ML-DSA verification requires an explicit OBSERVE_VERSION"
-  fi
   if [ "$OBSERVE_VERSION" = latest ]; then
     TAG=$(curl -sSL -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest" | sed 's#.*/tag/##')
   else
@@ -73,18 +70,6 @@ verify_release() {
   openssl pkeyutl -verify -pubin -inkey "$TMP/release.pub" -rawin \
     -in "$TMP/checksums.txt" -sigfile "$TMP/checksums.txt.sig" >/dev/null 2>&1 ||
     die "release signature verification failed; use Homebrew if this OpenSSL lacks Ed25519 support"
-
-  if [ -n "$OBSERVE_MLDSA_PUBLIC_KEY" ]; then
-    [ -f "$OBSERVE_MLDSA_PUBLIC_KEY" ] || die "missing trusted ML-DSA public key file"
-    curl -fsSL -o "$TMP/checksums.txt.mldsa65.sig" "$RELEASE_URL/checksums.txt.mldsa65.sig" ||
-      die "could not download required ML-DSA checksum signature"
-    [ "$(wc -c < "$TMP/checksums.txt.mldsa65.sig")" -eq 3309 ] ||
-      die "invalid ML-DSA-65 signature length"
-    openssl pkeyutl -verify -pubin -inkey "$OBSERVE_MLDSA_PUBLIC_KEY" \
-      -pkeyopt context-string:teploy-observe-release-v1 \
-      -in "$TMP/checksums.txt" -sigfile "$TMP/checksums.txt.mldsa65.sig" >/dev/null 2>&1 ||
-      die "ML-DSA release signature verification failed; check the pinned key and OpenSSL version"
-  fi
 
   HASH_COUNT=$(awk -v asset="$ASSET" '$2 == asset || $2 == "*" asset { count++ } END { print count + 0 }' "$TMP/checksums.txt")
   [ "$HASH_COUNT" -eq 1 ] || die "expected exactly one checksum for $ASSET"
@@ -218,6 +203,52 @@ restart_existing_service() {
   $SUDO systemctl start observe.service || die "rollback restart failed"
   die "installation failed; previous version restored"
 }
+
+check_staging_path() {
+  entry=$1
+  if [ ! -L "$entry" ]; then
+    case "$(uname -s)" in
+      Darwin) metadata=$(/usr/bin/stat -f '%u %Lp' "$entry") || return 1 ;;
+      Linux) metadata=$(/usr/bin/stat -c '%u %a' "$entry") || return 1 ;;
+      *) return 1 ;;
+    esac
+    case "$metadata" in
+      '0 '*[0145][0145]) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+[ -z "${OBSERVE_MLDSA_PUBLIC_KEY+x}" ] || die "Environment signing keys are unsupported. Provision the staging verifier and pinned root."
+
+case "$OBSERVE_CHANNEL" in
+  staging)
+    VERIFIER=/usr/local/libexec/observe-staging/observe-verify
+    PROVISION='Provision the trusted observe-verify binary, staging root, and floor out of band in /usr/local/libexec/observe-staging. See the staging pilot runbook.'
+    [ -f "$VERIFIER" ] && [ -x "$VERIFIER" ] || die "$PROVISION"
+    entry=$VERIFIER
+    while :; do
+      check_staging_path "$entry" || die "$PROVISION"
+      [ "$entry" != / ] || break
+      entry=$(dirname "$entry")
+    done
+    [ "$("$VERIFIER" protocol)" = teploy-observe-manifest/v1 ] || die "$PROVISION"
+    case "$0" in
+      /*) INSTALLER=$0 ;;
+      *) INSTALLER="$(pwd -P)/$0" ;;
+    esac
+    [ -f "$INSTALLER" ] || die "Save the staging installer to a file before running it."
+    need_sudo
+    $SUDO "$VERIFIER" preflight || die "$PROVISION"
+    exec $SUDO "$VERIFIER" install --version "$OBSERVE_VERSION" --installer "$INSTALLER"
+    ;;
+  legacy)
+    [ ! -e /usr/local/libexec/observe-staging/config.json ] ||
+      die "This host has a provisioned staging updater. Use the staging installer or observe upgrade."
+    ;;
+  *) die "unsupported OBSERVE_CHANNEL: $OBSERVE_CHANNEL" ;;
+esac
+
 
 require curl
 require tar

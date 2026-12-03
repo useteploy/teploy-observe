@@ -131,17 +131,24 @@ func comparePrerelease(a, b string) int {
 		if ap[i] == bp[i] {
 			continue
 		}
-		an, ae := strconv.ParseUint(ap[i], 10, 64)
-		bn, be := strconv.ParseUint(bp[i], 10, 64)
+		an := ap[i] != "" && strings.Trim(ap[i], "0123456789") == ""
+		bn := bp[i] != "" && strings.Trim(bp[i], "0123456789") == ""
 		switch {
-		case ae == nil && be == nil:
-			if an < bn {
+		case an && bn:
+			aNumber := strings.TrimLeft(ap[i], "0")
+			bNumber := strings.TrimLeft(bp[i], "0")
+			if len(aNumber) < len(bNumber) {
 				return -1
 			}
-			return 1
-		case ae == nil:
+			if len(aNumber) > len(bNumber) {
+				return 1
+			}
+			if order := strings.Compare(aNumber, bNumber); order != 0 {
+				return order
+			}
+		case an:
 			return -1
-		case be == nil:
+		case bn:
 			return 1
 		case ap[i] < bp[i]:
 			return -1

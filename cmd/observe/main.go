@@ -2014,6 +2014,7 @@ func runRestore(cfg config.Config, logger *slog.Logger) {
 
 func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 	requestedVersion := "latest"
+	rollback := false
 	service := "observe.service"
 	healthURL := upgrade.HealthURL(cfg.Addr)
 	for i := 0; i < len(args); i++ {
@@ -2039,8 +2040,17 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 			}
 			healthURL = strings.TrimRight(args[i+1], "/")
 			i++
+		case "--rollback":
+			if !stagingRelease {
+				logger.Error("upgrade: rollback is available for staging builds")
+				os.Exit(2)
+			}
+			rollback = true
 		case "-h", "--help":
 			fmt.Println("usage: observe upgrade [--version VERSION] [--service UNIT] [--health-url URL]")
+			if stagingRelease {
+				fmt.Println("       observe upgrade --rollback [--service UNIT] [--health-url URL]")
+			}
 			return
 		default:
 			logger.Error("upgrade: unknown argument", "arg", args[i])
@@ -2075,6 +2085,18 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 	if os.Geteuid() != 0 {
 		logger.Error("upgrade: root is required to replace the system binary; rerun with sudo")
 		os.Exit(1)
+	}
+	if stagingRelease {
+		pilot, err := upgrade.OpenPilot()
+		if err == nil {
+			err = pilot.Upgrade(context.Background(), currentBinary, requestedVersion, upgrade.SystemdManager{Unit: service}, healthURL, rollback)
+		}
+		if err != nil {
+			logger.Error("staging upgrade failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("staging upgrade complete")
+		return
 	}
 	currentVersion, err := upgrade.ParseVersion(version)
 	if err != nil {
