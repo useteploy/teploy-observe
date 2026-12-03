@@ -3,11 +3,9 @@
 Chart: `packaging/helm/observe`. It deploys one Observe pod and one Nucleus pod
 (both StatefulSets), mirroring `docker-compose.yml`.
 
-Status of this chart: written against the compose file and systemd units. It has
-not been installed on a cluster, and `helm lint` / `helm template` had not been
-run when it was written (no Helm in the authoring environment). The
-`.github/workflows/helm.yml` workflow runs lint, template and kubeconform; treat
-a green run of that workflow as the first real validation.
+The [Helm chart workflow](../../.github/workflows/helm.yml) lints and renders the
+chart, validates the Kubernetes manifests, and runs the populated upgrade
+rehearsal described below.
 
 ## Single instance only
 
@@ -66,8 +64,24 @@ Before upgrading across an engine version:
    `helm upgrade ... --set nucleus.image.tag=v1.1.1`. Move the engine as its
    own step afterwards.
 
-CI runs Observe against `v1.3.0` on a fresh database. An in-place move from
-`v1.1.1` on a chart install has not been rehearsed.
+Chart 0.2.3 defaults to Observe 0.2.3 and keeps the Nucleus image on `v1.3.0`.
+The workload can restart when chart labels change, so plan for a short outage
+even on this same-engine upgrade.
+
+The rehearsal installs chart 0.2.2 with Observe 0.2.2 and Nucleus `v1.3.0`
+in a disposable kind cluster. The 0.2.2 fixture adds the missing Nucleus
+pod bind address and passes the PVC group as a Helm value. Chart 0.2.3
+includes both settings. The rehearsal writes a marker event, verifies it
+is queryable before running `helm upgrade`, and then checks readiness,
+the running image tags, both PVC identities, reuse of the admin token and
+telemetry key, and ingestion of a new event. Its scope is Observe 0.2.2 to 0.2.3 with
+Nucleus `v1.3.0` throughout. An in-place engine upgrade from `v1.1.1` remains
+unverified.
+
+To run the same rehearsal locally, install Docker, kind 0.26.0, Helm 3.16.2,
+kubectl 1.30.8, jq, curl, and OpenSSL. Use a checkout with Git history and run
+`packaging/helm/observe/ci/upgrade-rehearsal.sh` from the repository root. It
+creates a fresh cluster with a separate kubeconfig and deletes it on exit.
 
 ## Secrets
 
@@ -196,13 +210,13 @@ port-forward) before exposing the dashboard.
 Observe runs as uid/gid 10001 (the Dockerfile user) with a read-only root
 filesystem, all capabilities dropped, no privilege escalation, `RuntimeDefault`
 seccomp, and `fsGroup: 10001` so the PVC is writable. The only writable paths
-are the data PVC and `/tmp`. The read-only root filesystem was derived from
-reading the code (temp files and the data dir are the writes found); it has not
-been run. If a feature fails with a read-only error, set
+are the data PVC and `/tmp`. The populated upgrade rehearsal uses these
+defaults. If a feature fails with a read-only error, set
 `securityContext.readOnlyRootFilesystem=false` and report the path.
 
-The Nucleus container drops capabilities and escalation but keeps the image's
-user and a writable root filesystem, because its image layout was not verified.
+The Nucleus container drops capabilities and blocks privilege escalation.
+It uses the image's UID/GID 10001 and a writable root filesystem, with
+`fsGroup: 10001` for the data volume.
 
 Resource defaults come from `BENCHMARKS.md` (91 MB idle, 124 MB after the full
 benchmark, Nucleus 72 to 100 MB on a 4-core test box) with headroom for the

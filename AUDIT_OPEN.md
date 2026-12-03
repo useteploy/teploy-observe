@@ -134,9 +134,13 @@ skew refused at admission with a 400).
   from backup version-collapsing (tie semantics).
 - Multi-tenancy/orgs/SCIM, per-site RBAC, SAML, HA/clustering, PromQL:
   design notes only (docs/design/); owner decisions.
-- Helm chart linted and fully rendered for the first time (2026-10-04,
-  0 failures); the Nucleus container user/filesystem layout inside a
-  real cluster remains unverified.
+- Helm chart 0.2.3 (`packaging/helm/observe`) was rehearsed live in CI on a
+  disposable `kind` cluster (`0.2.2 → 0.2.3` with Nucleus held at `v1.3.0`,
+  populated PVCs preserved, admin token and telemetry key continuity verified,
+  2026-12-02). Nucleus `UID/GID 10001` and `--host 0.0.0.0` bind were verified
+  against `ghcr.io/neutron-build/nucleus:v1.3.0`; CSI-enforced `fsGroup`
+  behavior (kind uses hostPath) and an in-place `v1.1.1 → v1.3.0` engine
+  upgrade remain unverified.
 - Watch item: legacy ORDER BY on an aliased text cast in `logs.go`
   legacySearchQuery and `tracing/query.go` - if a live run shows a
   textual sort, log the Nucleus conformance bug upstream.
