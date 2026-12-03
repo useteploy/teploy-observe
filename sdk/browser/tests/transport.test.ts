@@ -208,7 +208,10 @@ test("pagehide: keepalive flush + honest undelivered snapshot", async () => {
     const pagehide = listeners.get("pagehide");
     assert.ok(pagehide, "pagehide listener registered");
     pagehide!();
-    await sleep(50); // let the keepalive flush settle
+    const deadline = Date.now() + 2000;
+    while ((getStats()?.deliveredEvents ?? 0) < 3 && Date.now() < deadline) {
+      await sleep(10);
+    }
 
     const stats = getStats()!;
     assert.equal(stats.undeliveredAtUnload, 3, "snapshot taken before the flush attempt");

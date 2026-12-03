@@ -37,3 +37,28 @@ other version-tagged Actions remain explicit tool provenance limits.
 These workflows define future gates. Source editing or parser checks alone do not
 establish a successful hosted run, published artifact, deployed adoption, browser
 acceptance, or approved upstream integration.
+
+## SDK registry releases
+
+SDKs have their own versions and tags. A server release publishes the server artifacts.
+Before pushing an SDK tag, confirm that the package version matches the tag and the
+registry publisher is bound to GitHub repository `useteploy/teploy-observe` and workflow
+`release.yml`. These jobs run on GitHub-hosted runners without a named environment.
+
+| Package | Tag |
+|---|---|
+| `@teploy/observe-browser` | `sdk-browser-v<version>` |
+| `@teploy/observe-sentry-shim` | `sdk-sentry-shim-v<version>` |
+| `teploy-observe` (Python) | `sdk-python-v<version>` |
+
+The registry owner configures each npm package's trusted publisher. For a new package,
+confirm scope ownership and complete the registry's first-publication setup before
+tagging. Configure the npm trusted publisher right before tagging (unused new
+trusted-publisher configurations expire after 2 days) and enable "Allow npm publish"
+if the registry defaults new publishers to stage-only. If the first version was
+published manually to establish ownership, use the next version for the first
+automated release. For a new PyPI package, configure a pending trusted publisher
+before the first tag. After publication, install the exact version in a fresh project
+or virtual environment and import it.
+[npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) ·
+[PyPI first publication](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
