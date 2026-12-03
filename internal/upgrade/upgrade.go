@@ -350,13 +350,17 @@ func archiveName(v Version) (string, error) {
 		return "", fmt.Errorf("unsupported operating system %s", osName)
 	}
 	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		return "", fmt.Errorf("unsupported architecture %s", arch)
+	}
+	return observeArchiveFilename(v.String(), osName, arch), nil
+}
+
+func observeArchiveFilename(version, osName, arch string) string {
 	if arch == "amd64" {
 		arch = "x86_64"
 	}
-	if arch != "x86_64" && arch != "arm64" {
-		return "", fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
-	}
-	return fmt.Sprintf("observe_%s_%s_%s.tar.gz", v, osName, arch), nil
+	return fmt.Sprintf("observe_%s_%s_%s.tar.gz", version, osName, arch)
 }
 
 func (c *ReleaseClient) downloadArchive(ctx context.Context, url, path string, want [sha256.Size]byte) error {
@@ -473,6 +477,8 @@ type ServiceManager interface {
 type SystemdManager struct {
 	Unit string
 }
+
+func (m SystemdManager) pilotUnit() string { return m.Unit }
 
 func (m SystemdManager) run(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "systemctl", append(args, m.Unit)...)

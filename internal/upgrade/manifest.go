@@ -217,6 +217,7 @@ func (r *PilotRoot) parseManifest(data []byte, now time.Time) (Manifest, error) 
 		return m, err
 	}
 	seen := make(map[string]bool)
+	archives := 0
 	for _, target := range m.Targets {
 		if !safeTarget.MatchString(target.Filename) || !hexDigest.MatchString(target.SHA256) ||
 			target.Size <= 0 || target.Size > maxArchiveSize || seen[target.Filename] {
@@ -229,18 +230,29 @@ func (r *PilotRoot) parseManifest(data []byte, now time.Time) (Manifest, error) 
 				return m, errors.New("invalid installer or checksum target")
 			}
 		default:
-			if target.OS == "" && target.Arch == "" {
+			if !target.isObserveArchive() && target.OS == "" && target.Arch == "" {
 				continue
 			}
 			if (target.OS != "darwin" && target.OS != "linux") || (target.Arch != "amd64" && target.Arch != "arm64") {
 				return m, errors.New("unsupported staging target platform")
 			}
+			if target.Filename != observeArchiveFilename(m.Version, target.OS, target.Arch) {
+				return m, fmt.Errorf("staging archive filename disagrees with signed version or platform: %s", target.Filename)
+			}
+			archives++
 		}
 	}
 	if !seen["install.sh"] || !seen["checksums.txt"] {
 		return m, errors.New("staging manifest requires install.sh and checksums.txt")
 	}
+	if archives == 0 {
+		return m, errors.New("staging manifest requires an Observe archive")
+	}
 	return m, nil
+}
+
+func (t Target) isObserveArchive() bool {
+	return strings.HasPrefix(t.Filename, "observe_") && strings.HasSuffix(t.Filename, ".tar.gz")
 }
 
 func (m Manifest) checkFreshness(now time.Time) error {

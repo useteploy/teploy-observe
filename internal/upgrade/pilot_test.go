@@ -11,6 +11,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,8 +95,29 @@ func newPilotFixture(t *testing.T) pilotFixture {
 		Version: "2.1.0", Sequence: 2, IssuedAt: now.Format(time.RFC3339),
 		ExpiresAt: now.Add(time.Hour).Format(time.RFC3339), PolicyVersion: PilotPolicy, Signers: r.signers,
 		Targets: []Target{{Filename: "install.sh", Size: 1, SHA256: Digest([]byte("i"))},
-			{Filename: "checksums.txt", Size: 1, SHA256: Digest([]byte("c"))}},
+			{Filename: "checksums.txt", Size: 1, SHA256: Digest([]byte("c"))},
+			{Filename: "observe_2.1.0_linux_x86_64.tar.gz", OS: "linux", Arch: "amd64", Size: 1, SHA256: Digest([]byte("a"))}},
 	}}
+}
+
+func fixtureArchive(t *testing.T, payload []byte) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tr := tar.NewWriter(gz)
+	if err := tr.WriteHeader(&tar.Header{Name: "observe", Mode: 0755, Size: int64(len(payload))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tr.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return archive.Bytes()
 }
 
 func signFixture(t *testing.T, f pilotFixture, raw []byte, context string) ([]byte, []byte) {
@@ -187,6 +210,13 @@ func TestPilotManifestRejections(t *testing.T) {
 func TestPilotCustodyAndRotation(t *testing.T) {
 	f := newPilotFixture(t)
 	backup := newPilotFixture(t)
+	payload := []byte("candidate")
+	archive := fixtureArchive(t, payload)
+	target := &f.manifest.Targets[2]
+	target.Size, target.SHA256 = int64(len(archive)), Digest(archive)
+	receipt := gateReceipt{Filename: target.Filename, ArchiveSHA256: target.SHA256,
+		ExecutableSHA256: Digest(payload), PolicyVersion: PilotPolicy, Passed: true}
+	gate := marshalFixture(t, []gateReceipt{receipt})
 	raw := marshalFixture(t, f.manifest)
 	ed, err := f.root.SignEd25519(raw, f.ed, f.now)
 	if err != nil {
@@ -195,29 +225,128 @@ func TestPilotCustodyAndRotation(t *testing.T) {
 	dir := t.TempDir()
 	writeFixture(t, filepath.Join(dir, "install.sh"), []byte("i"))
 	writeFixture(t, filepath.Join(dir, "checksums.txt"), []byte("c"))
+	writeFixture(t, filepath.Join(dir, target.Filename), archive)
 	revision := strings.Repeat("a", 40)
-	approval := marshalFixture(t, OfflineApproval{SourceRevision: revision, ManifestSHA256: Digest(raw)})
-	if _, err := f.root.CoSign(raw, ed, nil, f.seed[:], revision, dir, f.now); err == nil {
+	approval := marshalFixture(t, OfflineApproval{SourceRevision: revision, ManifestSHA256: Digest(raw), GateSHA256: Digest(gate)})
+	if _, err := f.root.CoSign(raw, ed, nil, gate, f.seed[:], revision, dir, f.now); err == nil {
 		t.Fatal("signed without offline approval")
 	}
-	if _, err := f.root.CoSign(raw, nil, approval, f.seed[:], revision, dir, f.now); err == nil {
+	if _, err := f.root.CoSign(raw, nil, approval, gate, f.seed[:], revision, dir, f.now); err == nil {
 		t.Fatal("signed without publisher")
 	}
-	if _, err := f.root.CoSign(raw, ed, approval, backup.seed[:], revision, dir, f.now); err == nil {
+	if _, err := f.root.CoSign(raw, ed, approval, gate, backup.seed[:], revision, dir, f.now); err == nil {
 		t.Fatal("signed with wrong key")
 	}
-	if _, err := f.root.CoSign(raw, ed, approval, f.seed[:], strings.Repeat("b", 40), dir, f.now); err == nil {
+	if _, err := f.root.CoSign(raw, ed, approval, gate, f.seed[:], strings.Repeat("b", 40), dir, f.now); err == nil {
 		t.Fatal("signed wrong revision")
 	}
-	pq, err := f.root.CoSign(raw, ed, approval, f.seed[:], revision, dir, f.now)
+	for _, tc := range []struct {
+		name string
+		edit func(*gateReceipt)
+	}{
+		{"missing receipt", nil},
+		{"archive digest", func(r *gateReceipt) { r.ArchiveSHA256 = Digest([]byte("wrong archive")) }},
+		{"executable digest", func(r *gateReceipt) { r.ExecutableSHA256 = Digest([]byte("wrong executable")) }},
+		{"failed gate", func(r *gateReceipt) { r.Passed = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var data []byte
+			if tc.edit != nil {
+				bad := receipt
+				tc.edit(&bad)
+				data = marshalFixture(t, []gateReceipt{bad})
+			}
+			approved := marshalFixture(t, OfflineApproval{SourceRevision: revision, ManifestSHA256: Digest(raw), GateSHA256: Digest(data)})
+			if _, err := f.root.CoSign(raw, ed, approved, data, f.seed[:], revision, dir, f.now); err == nil {
+				t.Fatal("co-signed with invalid gate evidence")
+			}
+		})
+	}
+	pq, err := f.root.CoSign(raw, ed, approval, gate, f.seed[:], revision, dir, f.now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.root.VerifyManifest(raw, ed, pq, f.now); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("every archive must be covered", func(t *testing.T) {
+		second := *target
+		second.Arch, second.Filename = "arm64", "observe_2.1.0_linux_arm64.tar.gz"
+		writeFixture(t, filepath.Join(dir, second.Filename), archive)
+		m := f.manifest
+		m.Targets = append(m.Targets, second)
+		raw := marshalFixture(t, m)
+		approved := marshalFixture(t, OfflineApproval{SourceRevision: revision, ManifestSHA256: Digest(raw), GateSHA256: Digest(gate)})
+		if _, err := f.root.CoSign(raw, ed25519.Sign(f.ed, raw), approved, gate, f.seed[:], revision, dir, f.now); err == nil ||
+			!strings.Contains(err.Error(), second.Filename) {
+			t.Fatalf("wanted rejection for missing second archive receipt, got %v", err)
+		}
+	})
+	t.Run("release CLI", func(t *testing.T) {
+		binary := filepath.Join(t.TempDir(), "observe-release")
+		cmd := exec.Command("go", "build", "-mod=vendor", "-o", binary, "../../cmd/observe-release")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("build observe-release: %v\n%s", err, out)
+		}
+		metadata := t.TempDir()
+		for name, body := range map[string][]byte{
+			"root": marshalFixture(t, f.bundle), "manifest": raw, "ed": ed, "seed": f.seed[:],
+		} {
+			writeFixture(t, filepath.Join(metadata, name), body)
+		}
+		for _, scenario := range []string{"missing gate", "tampered archive", "tampered executable digest", "valid gate"} {
+			t.Run(scenario, func(t *testing.T) {
+				writeFixture(t, filepath.Join(dir, target.Filename), archive)
+				gateData := gate
+				want := ""
+				switch scenario {
+				case "missing gate":
+					want = "no such file"
+				case "tampered archive":
+					altered := bytes.Clone(archive)
+					altered[len(altered)-1] ^= 1
+					writeFixture(t, filepath.Join(dir, target.Filename), altered)
+					want = "digest"
+				case "tampered executable digest":
+					bad := receipt
+					bad.ExecutableSHA256 = Digest([]byte("wrong binary"))
+					gateData = marshalFixture(t, []gateReceipt{bad})
+					want = "gate executable digest mismatch"
+				}
+				if scenario != "missing gate" {
+					writeFixture(t, filepath.Join(metadata, "gate"), gateData)
+				}
+				writeFixture(t, filepath.Join(metadata, "approval"), marshalFixture(t, OfflineApproval{
+					SourceRevision: revision, ManifestSHA256: Digest(raw), GateSHA256: Digest(gateData),
+				}))
+				cmd := exec.Command(binary, "cosign", "root", "manifest", "ed", "seed", "approval", revision, dir, "gate", "signature")
+				cmd.Dir = metadata
+				out, err := cmd.CombinedOutput()
+				sigPath := filepath.Join(metadata, "signature")
+				if want != "" {
+					if err == nil || !strings.Contains(string(out), want) {
+						t.Fatalf("wanted %q, got %v\n%s", want, err, out)
+					}
+					if _, err := os.Lstat(sigPath); !os.IsNotExist(err) {
+						t.Fatalf("unexpected signature: %v", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("co-sign valid gate: %v\n%s", err, out)
+				}
+				pq, err := os.ReadFile(sigPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.root.VerifyManifest(raw, ed, pq, f.now); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 	writeFixture(t, filepath.Join(dir, "install.sh"), []byte("x"))
-	if _, err := f.root.CoSign(raw, ed, approval, f.seed[:], revision, dir, f.now); err == nil {
+	if _, err := f.root.CoSign(raw, ed, approval, gate, f.seed[:], revision, dir, f.now); err == nil {
 		t.Fatal("signed wrong artifact")
 	}
 	for i, name := range []string{"ed25519", "mldsa65"} {
@@ -372,6 +501,198 @@ func TestPilotArchiveAndTarget(t *testing.T) {
 	}
 }
 
+func TestPilotRejectsArchiveExpansionDuringPreparation(t *testing.T) {
+	for _, trailing := range []bool{false, true} {
+		name := "aggregate entries"
+		if trailing {
+			name = "trailing data after tar EOF"
+		}
+		t.Run(name, func(t *testing.T) {
+			var archive bytes.Buffer
+			gz, err := gzip.NewWriterLevel(&archive, gzip.BestSpeed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tr := tar.NewWriter(gz)
+			writeZeros := func(w io.Writer, size int64) {
+				t.Helper()
+				if _, err := io.CopyN(w, zeroReader{}, size); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := tr.WriteHeader(&tar.Header{Name: "observe", Mode: 0755, Size: 1}); err != nil {
+				t.Fatal(err)
+			}
+			writeZeros(tr, 1)
+			if !trailing {
+				for _, entry := range []string{"first", "second"} {
+					if err := tr.WriteHeader(&tar.Header{Name: entry, Mode: 0644, Size: maxArchiveSize / 2}); err != nil {
+						t.Fatal(err)
+					}
+					writeZeros(tr, maxArchiveSize/2)
+				}
+			}
+			if err := tr.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if trailing {
+				writeZeros(gz, maxArchiveSize)
+			}
+			if err := gz.Close(); err != nil {
+				t.Fatal(err)
+			}
+			p, floor, _, _ := stateFixture(t)
+			f := newPilotFixture(t)
+			p.Root = f.root
+			floor.RootSHA256 = f.root.fingerprint
+			if err := writePilotJSON(p.dir, "floor.json", floor); err != nil {
+				t.Fatal(err)
+			}
+			m := f.manifest
+			v, _ := parsePilotVersion(m.Version)
+			asset, err := archiveName(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sum := Digest(archive.Bytes())
+			sums := []byte(sum + "  " + asset + "\n")
+			m.Targets[1] = Target{Filename: "checksums.txt", Size: int64(len(sums)), SHA256: Digest(sums)}
+			m.Targets[2] = Target{Filename: asset, OS: runtime.GOOS, Arch: runtime.GOARCH, Size: int64(archive.Len()), SHA256: sum}
+			raw := marshalFixture(t, m)
+			ed, pq := signFixture(t, f, raw, ManifestContext)
+			files := map[string][]byte{
+				PilotManifestFile: raw, PilotEdSignature: ed, PilotPQSignature: pq,
+				"install.sh": []byte("i"), "checksums.txt": sums, asset: archive.Bytes(),
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, ok := files[filepath.Base(r.URL.Path)]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+			p.Config.ReleaseURL = server.URL
+			floorPath := filepath.Join(p.dir, "floor.json")
+			before, err := os.ReadFile(floorPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.run(context.Background(), "", "", nil, "", false); err == nil || !strings.Contains(err.Error(), "exceeds expansion limit") {
+				t.Fatalf("wanted expansion limit error, got %v", err)
+			}
+			assertPilotState(t, p, floor)
+			if after, err := os.ReadFile(floorPath); err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("floor bytes changed: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(p.dir, "journal.json")); !os.IsNotExist(err) {
+				t.Fatalf("unexpected transaction journal: %v", err)
+			}
+		})
+	}
+}
+
+type zeroReader struct{}
+
+func (zeroReader) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+func TestPilotBothSignersRejectInvalidArchiveTargets(t *testing.T) {
+	f := newPilotFixture(t)
+	for name, edit := range map[string]func(*Manifest){
+		"no archive":          func(m *Manifest) { m.Targets = m.Targets[:2] },
+		"unqualified archive": func(m *Manifest) { m.Targets[2].Arch, m.Targets[2].OS = "", "" },
+		"wrong version":       func(m *Manifest) { m.Version = "2.1.1" },
+		"wrong OS":            func(m *Manifest) { m.Targets[2].OS = "darwin" },
+		"wrong arch":          func(m *Manifest) { m.Targets[2].Arch = "arm64" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := f.manifest
+			m.Targets = append([]Target(nil), m.Targets...)
+			edit(&m)
+			raw := marshalFixture(t, m)
+			_, edErr := f.root.SignEd25519(raw, f.ed, f.now)
+			_, pqErr := f.root.CoSign(raw, ed25519.Sign(f.ed, raw), nil, nil, f.seed[:], "", "", f.now)
+			if edErr == nil || pqErr == nil || edErr.Error() != pqErr.Error() {
+				t.Fatalf("wanted both signers to reject archive metadata: Ed25519=%v ML-DSA=%v", edErr, pqErr)
+			}
+		})
+	}
+}
+
+func TestPilotGateRejectsCandidatesAcceptingBadFixtures(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, filepath.Join(dir, "go.mod"), []byte("module github.com/useteploy/teploy-observe\n\ngo 1.26.0\n"))
+	if err := os.MkdirAll(filepath.Join(dir, "cmd", "observe"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, filepath.Join(dir, "cmd", "observe", "main.go"), []byte(`package main
+import ("fmt"; "os")
+var version string
+func main() {
+	fixture, err := os.Readlink("releases/latest")
+	if err != nil { panic(err) }
+	if fixture == os.Getenv("ACCEPT_FIXTURE") { return }
+	switch fixture {
+	case "single": fmt.Fprintln(os.Stderr, "manifest.mldsa65.sig")
+	case "downgrade": fmt.Fprintln(os.Stderr, "version or policy downgrade")
+	case "policy": fmt.Fprintln(os.Stderr, "invalid staging manifest scope")
+	}
+	os.Exit(1)
+}
+`))
+	cmd := exec.Command("go", "build", "-mod=vendor", "-tags=observe_staging", "-ldflags=-X main.version=2.1.0", "-o", "observe", "./cmd/observe")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build gate regression candidate: %v\n%s", err, out)
+	}
+	binary := filepath.Join(dir, "observe")
+	body, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive := fixtureArchive(t, body)
+	if err := os.Remove(binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractPilotBinary(bytes.NewReader(archive), binary); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(binary, 0755); err != nil {
+		t.Fatal(err)
+	}
+	f := newPilotFixture(t)
+	if err := checkPilotCandidate(filepath.Join(dir, "observe"), f.manifest); err != nil {
+		t.Fatalf("regression candidate must claim staging policy: %v", err)
+	}
+	writeFixture(t, filepath.Join(dir, "floor.json"), []byte("{}"))
+	if err := os.Mkdir(filepath.Join(dir, "releases"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	harness, err := filepath.Abs("../../scripts/test-pq-staging-pilot.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, accepted := range []string{"single", "downgrade", "policy", ""} {
+		t.Run(fmt.Sprintf("accept_%s", accepted), func(t *testing.T) {
+			cmd := exec.Command("sh", harness, "--probe", "floor.json", "http://127.0.0.1:18080/healthz")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "ACCEPT_FIXTURE="+accepted)
+			out, err := cmd.CombinedOutput()
+			if accepted == "" {
+				if err != nil {
+					t.Fatalf("rejecting candidate failed gate: %v\n%s", err, out)
+				}
+			} else if err == nil || !strings.Contains(string(out), "Candidate accepted "+accepted+" fixture") {
+				t.Fatalf("candidate accepted bad fixture without failing gate: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
 func TestPilotOpenSSLInterop(t *testing.T) {
 	openssl := os.Getenv("OBSERVE_TEST_OPENSSL")
 	if openssl == "" {
@@ -434,11 +755,7 @@ func TestPilotEmitFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	arch := os.Getenv("OBSERVE_TEST_FIXTURE_ARCH")
-	fileArch := arch
-	if arch == "amd64" {
-		fileArch = "x86_64"
-	}
-	for _, test := range []struct {
+	tests := []struct {
 		label, version, binary string
 		sequence               uint64
 	}{
@@ -448,42 +765,56 @@ func TestPilotEmitFixture(t *testing.T) {
 		{"downgrade", "2.0.0", "initial", 4},
 		{"policy", "2.2.0", "next", 4},
 		{"expired", "2.2.0", "next", 4},
-	} {
+	}
+	var gatedArchive []byte
+	if filename := os.Getenv("OBSERVE_TEST_GATE_ARCHIVE"); filename != "" {
+		version := os.Getenv("OBSERVE_TEST_GATE_VERSION")
+		v, err := parsePilotVersion(version)
+		if err != nil || Compare(v, Version{}) <= 0 || filepath.Base(filename) != observeArchiveFilename(version, "linux", arch) {
+			t.Fatalf("invalid gate archive filename or version: %s", filename)
+		}
+		gatedArchive, err = readPilotFile(filename, maxArchiveSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := archiveExecutableDigest(gatedArchive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The host script publishes this record only after the container passes.
+		writeFixture(t, filepath.Join(dir, "receipt.json"), marshalFixture(t, gateReceipt{
+			Filename: filepath.Base(filename), ArchiveSHA256: Digest(gatedArchive),
+			ExecutableSHA256: digest, PolicyVersion: PilotPolicy,
+		}))
+		tests[0].version, tests[1].version, tests[2].version, tests[4].version = version, version, version, version
+		tests[3].version = "0.0.0"
+		tests = tests[:5]
+	}
+	for _, test := range tests {
 		release := filepath.Join(dir, "releases", test.label)
 		if err := os.MkdirAll(release, 0755); err != nil {
 			t.Fatal(err)
 		}
-		payload, err := os.ReadFile(filepath.Join(dir, "observe-"+test.binary))
-		if err != nil {
-			t.Fatal(err)
+		archive := gatedArchive
+		if archive == nil || test.label == "downgrade" {
+			payload, err := os.ReadFile(filepath.Join(dir, "observe-"+test.binary))
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive = fixtureArchive(t, payload)
 		}
-		var compressed bytes.Buffer
-		gz := gzip.NewWriter(&compressed)
-		tarball := tar.NewWriter(gz)
-		if err := tarball.WriteHeader(&tar.Header{Name: "observe", Mode: 0755, Size: int64(len(payload))}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tarball.Write(payload); err != nil {
-			t.Fatal(err)
-		}
-		if err := tarball.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := gz.Close(); err != nil {
-			t.Fatal(err)
-		}
-		asset := "observe_" + test.version + "_linux_" + fileArch + ".tar.gz"
-		sums := []byte(Digest(compressed.Bytes()) + "  " + asset + "\n")
+		asset := observeArchiveFilename(test.version, "linux", arch)
+		sums := []byte(Digest(archive) + "  " + asset + "\n")
 		m := f.manifest
 		m.Version, m.Sequence = test.version, test.sequence
 		m.Targets = []Target{
 			{Filename: "install.sh", Size: int64(len(script)), SHA256: Digest(script)},
 			{Filename: "checksums.txt", Size: int64(len(sums)), SHA256: Digest(sums)},
-			{Filename: asset, OS: "linux", Arch: arch, Size: int64(compressed.Len()), SHA256: Digest(compressed.Bytes())},
+			{Filename: asset, OS: "linux", Arch: arch, Size: int64(len(archive)), SHA256: Digest(archive)},
 		}
 		writeFixture(t, filepath.Join(release, "install.sh"), script)
 		writeFixture(t, filepath.Join(release, "checksums.txt"), sums)
-		writeFixture(t, filepath.Join(release, asset), compressed.Bytes())
+		writeFixture(t, filepath.Join(release, asset), archive)
 		switch test.label {
 		case "policy":
 			m.PolicyVersion = 0
@@ -493,18 +824,6 @@ func TestPilotEmitFixture(t *testing.T) {
 		}
 		raw := marshalFixture(t, m)
 		ed, pq := signFixture(t, f, raw, ManifestContext)
-		if test.label == "bootstrap" || test.label == "upgrade" {
-			revision := strings.Repeat("a", 40)
-			approval := marshalFixture(t, OfflineApproval{SourceRevision: revision, ManifestSHA256: Digest(raw)})
-			ed, err = f.root.SignEd25519(raw, f.ed, f.now)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pq, err = f.root.CoSign(raw, ed, approval, f.seed[:], revision, release, f.now)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
 		writeFixture(t, filepath.Join(release, PilotManifestFile), raw)
 		writeFixture(t, filepath.Join(release, PilotEdSignature), ed)
 		if test.label != "single" {
@@ -539,26 +858,12 @@ func TestPilotPreparedCandidate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var archive bytes.Buffer
-	gz := gzip.NewWriter(&archive)
-	tr := tar.NewWriter(gz)
-	if err := tr.WriteHeader(&tar.Header{Name: "observe", Mode: 0755, Size: int64(len(payload))}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tr.Write(payload); err != nil {
-		t.Fatal(err)
-	}
-	if err := tr.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	sums := []byte(Digest(archive.Bytes()) + "  " + name + "\n")
+	archive := fixtureArchive(t, payload)
+	sums := []byte(Digest(archive) + "  " + name + "\n")
 	m.Targets = []Target{
 		{Filename: "install.sh", Size: int64(len(script)), SHA256: Digest(script)},
 		{Filename: "checksums.txt", Size: int64(len(sums)), SHA256: Digest(sums)},
-		{Filename: name, Size: int64(archive.Len()), SHA256: Digest(archive.Bytes()), OS: runtime.GOOS, Arch: runtime.GOARCH},
+		{Filename: name, Size: int64(len(archive)), SHA256: Digest(archive), OS: runtime.GOOS, Arch: runtime.GOARCH},
 	}
 	raw := marshalFixture(t, m)
 	ed, pq := signFixture(t, f, raw, ManifestContext)
@@ -566,7 +871,7 @@ func TestPilotPreparedCandidate(t *testing.T) {
 		t.Run("candidate "+bad, func(t *testing.T) {
 			files := map[string][]byte{
 				PilotManifestFile: raw, PilotEdSignature: ed, PilotPQSignature: pq,
-				"install.sh": script, "checksums.txt": sums, name: archive.Bytes(),
+				"install.sh": script, "checksums.txt": sums, name: archive,
 			}
 			if body, ok := files[bad]; ok {
 				changed := bytes.Clone(body)

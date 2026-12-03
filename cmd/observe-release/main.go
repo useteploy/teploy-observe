@@ -15,7 +15,7 @@ import (
 )
 
 const usage = "usage: observe-release sign-ed ROOT MANIFEST PKCS8 OUTPUT\n" +
-	"       observe-release cosign ROOT MANIFEST ED_SIGNATURE SEED APPROVAL REVISION ARTIFACT_DIR OUTPUT\n" +
+	"       observe-release cosign ROOT MANIFEST ED_SIGNATURE SEED APPROVAL REVISION ARTIFACT_DIR GATE_RECEIPTS OUTPUT\n" +
 	"       observe-release verify ROOT MANIFEST ED_SIGNATURE PQ_SIGNATURE"
 
 func read(path string) ([]byte, error) {
@@ -49,7 +49,7 @@ func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	count := map[string]int{"sign-ed": 5, "cosign": 9, "verify": 5}
+	count := map[string]int{"sign-ed": 5, "cosign": 10, "verify": 5}
 	if len(args) != count[args[0]] {
 		return errors.New(usage)
 	}
@@ -110,16 +110,20 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	gate, err := read(args[8])
+	if err != nil {
+		return err
+	}
 	seed, err := read(args[4])
 	if err != nil {
 		return err
 	}
 	defer clear(seed)
-	sig, err := root.CoSign(manifest, edSig, approval, seed, args[6], args[7], now)
+	sig, err := root.CoSign(manifest, edSig, approval, gate, seed, args[6], args[7], now)
 	if err != nil {
 		return err
 	}
-	return writeSignature(args[8], sig)
+	return writeSignature(args[9], sig)
 }
 
 func main() {

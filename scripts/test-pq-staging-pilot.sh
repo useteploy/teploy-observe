@@ -1,35 +1,124 @@
 #!/bin/sh
 set -eu
+# Run inside the fixture directory with the candidate already installed.
+if [ "${1:-}" = --probe ]; then
+  shift
+  state=$1
+  health=$2
+  snapshot=$(mktemp -d)
+  trap 'rm -rf "$snapshot"' EXIT
+  cp ./observe "$snapshot/binary"
+  cp "$state" "$snapshot/floor"
+  reject() {
+    ln -sfn "$1" releases/latest
+    if ./observe upgrade --health-url "$health" > rejected.log 2>&1; then
+      printf 'Candidate accepted %s fixture\n' "$1" >&2
+      exit 1
+    fi
+    grep -F "$2" rejected.log
+    cmp ./observe "$snapshot/binary"
+    cmp "$state" "$snapshot/floor"
+  }
+  reject single 'manifest.mldsa65.sig'
+  reject downgrade 'version or policy downgrade'
+  reject policy 'invalid staging manifest scope'
+  exit 0
+fi
+
+# A default invocation must refuse legacy installation even if config.json
+# has been lost. Substitute only the fixed provisioning directory in a copy.
+test_missing_config() (
+  fixture=$(mktemp -d)
+  trap 'rm -rf "$fixture"' EXIT
+  mkdir -p "$fixture/trust/state" "$fixture/bin" "$fixture/install"
+  printf 'installed\n' > "$fixture/install/observe"
+  printf 'floor\n' > "$fixture/trust/state/floor.json"
+  chmod 0600 "$fixture/trust/state/floor.json"
+  cp "$fixture/install/observe" "$fixture/binary.before"
+  cp "$fixture/trust/state/floor.json" "$fixture/floor.before"
+  cat > "$fixture/bin/curl" <<'SH'
+#!/bin/sh
+touch "$OBSERVE_TEST_DOWNLOAD"
+exit 1
+SH
+  chmod 0755 "$fixture/bin/curl"
+  sed "s|^STAGING_DIRECTORY=/usr/local/libexec/observe-staging$|STAGING_DIRECTORY='$fixture/trust'|" scripts/install.sh > "$fixture/install.sh"
+  unset OBSERVE_CHANNEL OBSERVE_MLDSA_PUBLIC_KEY
+  if PATH="$fixture/bin:$PATH" OBSERVE_PREFIX="$fixture/install" OBSERVE_TEST_DOWNLOAD="$fixture/download" \
+    sh "$fixture/install.sh" > "$fixture/output" 2>&1; then
+    printf '%s\n' 'Legacy installer unexpectedly accepted missing staging config' >&2
+    exit 1
+  fi
+  grep -F 'This host has a provisioned staging updater' "$fixture/output"
+  test ! -e "$fixture/download"
+  test ! -e "$fixture/trust/config.json"
+  cmp "$fixture/install/observe" "$fixture/binary.before"
+  cmp "$fixture/trust/state/floor.json" "$fixture/floor.before"
+  printf '%s\n' 'Host missing-config installer regression passed'
+)
+
+caller=$(pwd -P)
 cd "$(dirname "$0")/.."
+test_missing_config
+if [ "${1:-}" = --host-only ]; then
+  [ "$#" -eq 1 ]
+  exit 0
+fi
 
 export GOPROXY=off
 export OBSERVE_TEST_OPENSSL="${OBSERVE_TEST_OPENSSL:-$(command -v openssl)}"
 go test -mod=vendor -count=1 -v ./internal/upgrade/... ./cmd/observe-verify/...
 
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-arch=$(go env GOARCH)
-go build -mod=vendor -tags=observe_staging -ldflags="-X main.version=2.1.0" \
-  -o "$tmp/observe-native" ./cmd/observe
-OBSERVE_TEST_CANDIDATE="$tmp/observe-native" \
-  go test -mod=vendor -count=1 -v -run '^TestPilotPreparedCandidate$' ./internal/upgrade
-if [ "$(go env GOOS)" = darwin ]; then
-  if "$tmp/observe-native" upgrade > "$tmp/unsupported.log" 2>&1; then
-    printf '%s\n' 'Unexpected success on unsupported updater platform' >&2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export CGO_ENABLED=0
+if [ "$#" -eq 0 ]; then
+  gate=0
+  set -- fixture
+else
+  if [ "$1" != --gate ] || [ "$#" -lt 3 ]; then
+    printf '%s\n' 'Usage: scripts/test-pq-staging-pilot.sh [--host-only | --gate RECEIPTS ARCHIVE...]' >&2
     exit 1
   fi
-  grep -F 'automatic upgrades require the direct Linux/systemd installation' "$tmp/unsupported.log"
+  gate=1
+  output=$2
+  case "$output" in /*) ;; *) output=$caller/$output ;; esac
+  shift 2
+  [ ! -e "$output" ]
+  [ ! -L "$output" ]
 fi
-export CGO_ENABLED=0
-GOOS=linux go build -mod=vendor -o "$tmp/observe-verify" ./cmd/observe-verify
-for pair in initial:2.0.0 candidate:2.1.0 next:2.2.0; do
-  name=${pair%:*}
-  version=${pair#*:}
-  GOOS=linux go build -mod=vendor -tags=observe_staging -ldflags="-X main.version=$version" \
-    -o "$tmp/observe-$name" ./cmd/observe
-done
-OBSERVE_TEST_FIXTURE="$tmp" OBSERVE_TEST_FIXTURE_ARCH="$arch" \
-  go test -mod=vendor -count=1 -run '^TestPilotEmitFixture$' ./internal/upgrade
+
+run_candidate() (
+  archive=$1
+  tmp=$2
+  mkdir "$tmp"
+  version=2.1.0
+  arch=$(go env GOARCH)
+  if [ "$gate" -eq 1 ]; then
+    name=${archive##*/}
+    case "$name" in
+      observe_*_linux_x86_64.tar.gz) arch=amd64 ;;
+      observe_*_linux_arm64.tar.gz) arch=arm64 ;;
+      *) printf 'Unsupported updater gate archive: %s\n' "$name" >&2; exit 1 ;;
+    esac
+    version=${name#observe_}
+    version=${version%_linux_*.tar.gz}
+    pairs=initial:0.0.0
+  else
+    archive=
+    pairs='initial:2.0.0 candidate:2.1.0 next:2.2.0'
+  fi
+  GOOS=linux GOARCH="$arch" go build -mod=vendor -o "$tmp/observe-verify" ./cmd/observe-verify
+  for pair in $pairs; do
+    name=${pair%:*}
+    fixture_version=${pair#*:}
+    GOOS=linux GOARCH="$arch" go build -mod=vendor -tags=observe_staging -ldflags="-X main.version=$fixture_version" \
+      -o "$tmp/observe-$name" ./cmd/observe
+  done
+  OBSERVE_TEST_FIXTURE="$tmp" OBSERVE_TEST_FIXTURE_ARCH="$arch" \
+    OBSERVE_TEST_GATE_ARCHIVE="$archive" OBSERVE_TEST_GATE_VERSION="$version" \
+    go test -mod=vendor -count=1 -run '^TestPilotEmitFixture$' ./internal/upgrade
+  cp scripts/test-pq-staging-pilot.sh "$tmp/harness.sh"
 
 cat > "$tmp/server.py" <<'PY'
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -63,6 +152,8 @@ set -eu
 rm -f /.dockerenv
 unset KUBERNETES_SERVICE_HOST
 cd /pilot
+gate=$1
+version=$2
 trust=/usr/local/libexec/observe-staging
 state=$trust/state/floor.json
 export PATH="/pilot/bin:$PATH"
@@ -120,26 +211,51 @@ until python3 -c 'import socket; socket.create_connection(("127.0.0.1", 18080),1
   [ "$i" -lt 10 ]
   sleep 1
 done
-serve single
-initial=$(sha256sum "$state")
-fail 'manifest.mldsa65.sig' sh ./install.sh
-[ ! -e /pilot/observe ] && [ "$initial" = "$(sha256sum "$state")" ]
+if [ "$gate" -eq 0 ]; then
+  serve single
+  initial=$(sha256sum "$state")
+  fail 'manifest.mldsa65.sig' sh ./install.sh
+  [ ! -e /pilot/observe ]
+  [ "$initial" = "$(sha256sum "$state")" ]
+fi
 serve bootstrap
 sh ./install.sh
-[ "$(./observe version)" = 'observe 2.0.0' ]
+if [ "$gate" -eq 0 ]; then
+  [ "$(./observe version)" = 'observe 2.0.0' ]
+else
+  [ "$(./observe version)" = "observe $version" ]
+fi
 sh ./install.sh
 
 touch /pilot/active
 serve upgrade
 ./observe upgrade --health-url "$health"
-[ "$(./observe version)" = 'observe 2.1.0' ]
+[ "$(./observe version)" = "observe $version" ]
+sh ./harness.sh --probe "$state" "$health"
+if [ "$gate" -eq 1 ]; then
+  python3 - "$state" <<'CHECK'
+import hashlib
+import json
+import sys
+
+with open("observe", "rb") as executable:
+    digest = hashlib.file_digest(executable, "sha256").hexdigest()
+with open("receipt.json") as record, open(sys.argv[1]) as state:
+    receipt = json.load(record)
+    floor = json.load(state)
+if digest != receipt["executable_sha256"] or floor["installed_sha256"] != digest or floor["sequence"] != 2:
+    sys.exit("The tested executable or staging floor does not match the gate fixture")
+CHECK
+  printf '%s\n' 'Proposed archive updater gate passed'
+  exit 0
+fi
+serve upgrade
 retry=$(snapshot)
 ./observe upgrade --health-url "$health"
 [ "$retry" = "$(snapshot)" ]
 
 # Check the actual compiled candidate's updater and require explicit rejection.
 serve single
-unchanged 'manifest.mldsa65.sig' ./observe upgrade --health-url "$health"
 cp releases/upgrade/manifest.mldsa65.sig releases/single/manifest.mldsa65.sig
 unchanged 'invalid ML-DSA-65 manifest signature' ./observe upgrade --health-url "$health"
 cp -R releases/upgrade releases/invalid-ed
@@ -154,24 +270,24 @@ cp -R releases/upgrade releases/invalid-sums
 printf 'x' >> releases/invalid-sums/checksums.txt
 serve invalid-sums
 unchanged 'response exceeds size limit' ./observe upgrade --health-url "$health"
-serve downgrade
-unchanged 'version or policy downgrade' ./observe upgrade --health-url "$health"
-serve policy
-unchanged 'invalid staging manifest scope' ./observe upgrade --health-url "$health"
 serve expired
 unchanged 'freshness policy' ./observe upgrade --health-url "$health"
 ln -sfn expired /pilot/releases/v2.2.0
 unchanged 'freshness policy' ./observe upgrade --version 2.2.0 --health-url "$health"
 unchanged 'Environment signing keys are unsupported' env OBSERVE_MLDSA_PUBLIC_KEY=/pilot/root.json sh ./install.sh
 
-cp "$state" /pilot/floor.good
-mv "$state" /pilot/floor.missing
+mv "$state" /pilot/floor.good
 installed=$(sha256sum /pilot/observe)
 fail 'missing or invalid staging floor' ./observe upgrade --health-url "$health"
-[ ! -e "$state" ] && [ "$installed" = "$(sha256sum /pilot/observe)" ]
-printf 'malformed' > "$state"
-unchanged 'missing or invalid staging floor' ./observe upgrade --health-url "$health"
+[ ! -e "$state" ]
+[ "$installed" = "$(sha256sum /pilot/observe)" ]
+(umask 077; printf 'malformed' > "$state")
+chmod 0600 "$state"
+unchanged 'invalid character' ./observe upgrade --health-url "$health"
 cp /pilot/floor.good "$state"
+chmod 0644 "$state"
+unchanged 'unsafe staging state permissions' ./observe upgrade --health-url "$health"
+mv /pilot/floor.good "$state"
 ./observe upgrade --rollback --health-url "$health"
 [ "$(./observe version)" = 'observe 2.0.0' ]
 serve downgrade
@@ -183,4 +299,27 @@ SH
 # temporary directory.
 tar -C "$tmp" -cf - . | docker run --rm -i --network none --platform "linux/$arch" \
   "${OBSERVE_TEST_CONTAINER_IMAGE:-python:3.13-slim}" \
-  sh -ec 'mkdir /pilot; tar --no-same-owner -xf - -C /pilot; chmod 0755 /pilot; exec sh /pilot/accept.sh'
+  sh -ec 'mkdir /pilot; tar --no-same-owner -xf - -C /pilot; chmod 0755 /pilot; exec sh /pilot/accept.sh "$1" "$2"' sh "$gate" "$version"
+)
+
+for archive do
+  # Resolve the archive against the caller's working directory before running
+  # Go tests, which execute from the package directory.
+  case "$archive" in
+    /*) ;;
+    *) archive=$caller/$archive ;;
+  esac
+  run_candidate "$archive" "$work/current"
+  if [ "$gate" -eq 1 ]; then
+    if [ -s "$work/records" ]; then
+      printf ',' >> "$work/records"
+    fi
+    record=$(sed 's/"passed":false}$/"passed":true}/' "$work/current/receipt.json")
+    printf '%s' "$record" >> "$work/records"
+  fi
+  rm -rf "$work/current"
+done
+if [ "$gate" -eq 1 ]; then
+  set -C
+  { printf '['; cat "$work/records"; printf ']'; } > "$output"
+fi

@@ -14,6 +14,21 @@ report lives outside the repo) — remediation record below. Round 4: audit
 passes 1-5) are closed history; their one surviving item is folded into F16
 below.
 
+## Staging ML-DSA pilot review of `8df6d73d`
+
+The staging branch addresses the eight findings with per-archive updater
+gate receipts checked by the offline co-signer, an installer guard based on
+the provisioning directory, journal-bound service recovery, durable backup
+pruning, and signed archive target validation. Regression coverage exercises
+corrupt and unsafe floors separately, tests archive expansion through
+release preparation, and verifies the default installer guard on macOS.
+The upgrade runbook documents manual verification of legacy checksums.
+
+The Docker acceptance run remains pending. Colima returned a containerd
+metadata database I/O error before starting the gate container, and the
+gate emitted no receipt. The host Go suite and native prepared-candidate
+integration passed.
+
 ## S1 (2026-10-03/04) - Competitive-gap and hardening sweep: verified live 2026-10-04
 
 Scope: the full list is in CHANGELOG `[Unreleased]`. The sweep itself was

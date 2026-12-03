@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,12 +51,20 @@ func assertPilotState(t *testing.T, p *Pilot, want pilotFloor) {
 }
 
 type pilotTestService struct {
+	unit           string
 	stops, starts  int
 	failFirstStart bool
 }
 
-func (*pilotTestService) IsActive(context.Context) error { return nil }
-func (s *pilotTestService) Stop(context.Context) error   { s.stops++; return nil }
+func (s *pilotTestService) pilotUnit() string {
+	if s.unit == "" {
+		return "observe.service"
+	}
+	return s.unit
+}
+func (*pilotTestService) VerifyExecutable(context.Context, string) error { return nil }
+func (*pilotTestService) IsActive(context.Context) error                 { return nil }
+func (s *pilotTestService) Stop(context.Context) error                   { s.stops++; return nil }
 func (s *pilotTestService) Start(context.Context) error {
 	s.starts++
 	if s.failFirstStart && s.starts == 1 {
@@ -175,17 +184,134 @@ func TestPilotFloorCorruptionAndConcurrentLock(t *testing.T) {
 	}
 	assertPilotState(t, p, before)
 	path := filepath.Join(p.dir, "floor.json")
-	writeFixture(t, path, []byte("corrupt"))
-	if _, err := p.readFloor(); err == nil {
-		t.Fatal("accepted corrupt floor")
-	}
-	if err := os.Remove(path); err != nil {
+	good := filepath.Join(p.dir, "floor.good")
+	if err := os.Rename(path, good); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := p.readFloor(); err == nil {
 		t.Fatal("accepted absent floor")
 	}
-	if digest, err := pilotBinaryDigest(p.Config.BinaryPath); err != nil || digest != before.InstalledSHA256 {
-		t.Fatal("installed binary changed")
+	if err := os.WriteFile(path, []byte("corrupt"), 0600); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := p.readFloor(); err == nil || !strings.Contains(err.Error(), "invalid character") {
+		t.Fatalf("wanted malformed floor rejection, got %v", err)
+	}
+	data, err := os.ReadFile(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, path, data)
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.readFloor(); err == nil || !strings.Contains(err.Error(), "unsafe staging state permissions") {
+		t.Fatalf("wanted unsafe floor permissions rejection, got %v", err)
+	}
+	if err := os.Rename(good, path); err != nil {
+		t.Fatal(err)
+	}
+	assertPilotState(t, p, before)
+
+}
+
+func TestPilotRecoveryRejectsDefaultServiceForCustomUnit(t *testing.T) {
+	p, before, after, candidate := stateFixture(t)
+	ctx := context.Background()
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"status":"ok","version":"2.0.0"}`)
+	}))
+	defer health.Close()
+	custom := &pilotTestService{unit: "observe-custom.service"}
+	if err := p.backup(before); err != nil {
+		t.Fatal(err)
+	}
+	journal := pilotJournal{Before: before, After: after, Restart: true, Unit: custom.unit, HealthURL: health.URL}
+	if err := writePilotJSON(p.dir, "journal.json", journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(candidate, p.Config.BinaryPath); err != nil {
+		t.Fatal(err)
+	}
+	defaultService := &pilotTestService{}
+	for _, attempt := range []struct {
+		service *pilotTestService
+		url     string
+	}{
+		{defaultService, HealthURL(":3000")},
+		{defaultService, health.URL},
+		{custom, HealthURL(":3000")},
+	} {
+		err := p.recover(ctx, before, attempt.service, attempt.url)
+		if err == nil || !strings.Contains(err.Error(), "recorded in the journal") ||
+			attempt.service.stops != 0 || attempt.service.starts != 0 {
+			t.Fatalf("unsafe mismatch recovery: %v, %+v", err, attempt.service)
+		}
+		if hash, err := pilotBinaryDigest(p.Config.BinaryPath); err != nil || hash != after.InstalledSHA256 {
+			t.Fatalf("binary changed on mismatch: %s, %v", hash, err)
+		}
+	}
+	if err := p.recover(ctx, before, custom, health.URL); err != nil {
+		t.Fatal(err)
+	}
+	assertPilotState(t, p, before)
+	if custom.stops != 1 || custom.starts != 1 {
+		t.Fatalf("custom service was not restored: %+v", custom)
+	}
+}
+
+func TestPilotPrunesBackupsAfterCrashRecoveryAndRollback(t *testing.T) {
+	p, first, second, candidate := stateFixture(t)
+	ctx := context.Background()
+	if err := p.transact(ctx, first, second, candidate, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	third := second
+	third.Sequence++
+	third.Version, third.InstalledVersion = "2.2.0", "2.2.0"
+	third.InstalledSHA256, third.ManifestSHA256 = Digest([]byte("third")), Digest([]byte("manifest 3"))
+	third.LastKnownGoodSHA256, third.LastKnownGoodVersion = second.InstalledSHA256, second.InstalledVersion
+	writeFixture(t, candidate, []byte("third"))
+	if err := p.transact(ctx, second, third, candidate, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	assertBackup := func(digest, want string) {
+		t.Helper()
+		if got, err := pilotBinaryDigest(p.backupPath(digest)); err != nil || got != want {
+			t.Fatalf("backup %s: got %s, want %s, err %v", digest, got, want, err)
+		}
+	}
+	assertBackup(first.InstalledSHA256, "")
+	assertBackup(second.InstalledSHA256, second.InstalledSHA256)
+	fourth := third
+	fourth.Sequence++
+	fourth.Version, fourth.InstalledVersion = "2.3.0", "2.3.0"
+	fourth.InstalledSHA256, fourth.ManifestSHA256 = Digest([]byte("fourth")), Digest([]byte("manifest 4"))
+	fourth.LastKnownGoodSHA256, fourth.LastKnownGoodVersion = third.InstalledSHA256, third.InstalledVersion
+	if err := p.backup(third); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePilotJSON(p.dir, "journal.json", pilotJournal{Before: third, After: fourth}); err != nil {
+		t.Fatal(err)
+	}
+	writeFixture(t, p.Config.BinaryPath, []byte("fourth"))
+	if err := writePilotJSON(p.dir, "floor.json", fourth); err != nil {
+		t.Fatal(err)
+	}
+	assertBackup(second.InstalledSHA256, second.InstalledSHA256)
+	if err := p.recover(ctx, fourth, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	assertPilotState(t, p, fourth)
+	assertBackup(second.InstalledSHA256, "")
+	assertBackup(third.InstalledSHA256, third.InstalledSHA256)
+	rollback := fourth
+	rollback.InstalledSHA256, rollback.InstalledVersion = fourth.LastKnownGoodSHA256, fourth.LastKnownGoodVersion
+	rollback.LastKnownGoodSHA256, rollback.LastKnownGoodVersion = "", ""
+	if err := p.transact(ctx, fourth, rollback, p.backupPath(rollback.InstalledSHA256), nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	assertPilotState(t, p, rollback)
+	assertBackup(fourth.InstalledSHA256, "")
+	assertBackup(third.InstalledSHA256, third.InstalledSHA256)
 }

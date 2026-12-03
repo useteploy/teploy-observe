@@ -1,9 +1,11 @@
 package upgrade
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -14,6 +16,28 @@ import (
 type OfflineApproval struct {
 	SourceRevision string `json:"source_revision"`
 	ManifestSHA256 string `json:"manifest_sha256"`
+	GateSHA256     string `json:"gate_sha256"`
+}
+
+type gateReceipt struct {
+	Filename         string `json:"filename"`
+	ArchiveSHA256    string `json:"archive_sha256"`
+	ExecutableSHA256 string `json:"executable_sha256"`
+	PolicyVersion    uint   `json:"policy_version"`
+	Passed           bool   `json:"passed"`
+}
+
+func archiveExecutableDigest(data []byte) (string, error) {
+	dir, err := os.MkdirTemp("", "observe-gate-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	binary := filepath.Join(dir, "observe")
+	if err := extractPilotBinary(bytes.NewReader(data), binary); err != nil {
+		return "", err
+	}
+	return pilotBinaryDigest(binary)
 }
 
 var revisionPattern = regexp.MustCompile(`^[a-f0-9]{40}$`)
@@ -28,7 +52,7 @@ func (r *PilotRoot) SignEd25519(raw []byte, key ed25519.PrivateKey, now time.Tim
 	return ed25519.Sign(key, raw), nil
 }
 
-func (r *PilotRoot) CoSign(raw, edSignature, approvalData, seed []byte, revision, artifacts string, now time.Time) ([]byte, error) {
+func (r *PilotRoot) CoSign(raw, edSignature, approvalData, gateData, seed []byte, revision, artifacts string, now time.Time) ([]byte, error) {
 	m, err := r.parseManifest(raw, now)
 	if err != nil {
 		return nil, err
@@ -43,6 +67,17 @@ func (r *PilotRoot) CoSign(raw, edSignature, approvalData, seed []byte, revision
 	if !revisionPattern.MatchString(revision) || approval.SourceRevision != revision || approval.ManifestSHA256 != Digest(raw) {
 		return nil, errors.New("offline approval differs from the supplied source revision or manifest")
 	}
+	var receipts []gateReceipt
+	if err := decodeCanonical(gateData, &receipts); err != nil || approval.GateSHA256 != Digest(gateData) {
+		return nil, errors.New("approved release gate receipt required")
+	}
+	byFilename := make(map[string]gateReceipt)
+	for _, receipt := range receipts {
+		if _, duplicate := byFilename[receipt.Filename]; duplicate {
+			return nil, errors.New("duplicate release gate receipt")
+		}
+		byFilename[receipt.Filename] = receipt
+	}
 	for _, target := range m.Targets {
 		data, err := readPilotFile(filepath.Join(artifacts, target.Filename), target.Size)
 		if err != nil {
@@ -51,6 +86,24 @@ func (r *PilotRoot) CoSign(raw, edSignature, approvalData, seed []byte, revision
 		if err := target.Verify(data); err != nil {
 			return nil, err
 		}
+		if !target.isObserveArchive() {
+			continue
+		}
+		receipt := byFilename[target.Filename]
+		if !receipt.Passed || receipt.ArchiveSHA256 != target.SHA256 || receipt.PolicyVersion != m.PolicyVersion {
+			return nil, fmt.Errorf("missing or mismatched passing gate receipt for %s", target.Filename)
+		}
+		digest, err := archiveExecutableDigest(data)
+		if err != nil {
+			return nil, fmt.Errorf("inspect gated archive %s: %w", target.Filename, err)
+		}
+		if digest != receipt.ExecutableSHA256 {
+			return nil, fmt.Errorf("gate executable digest mismatch for %s", target.Filename)
+		}
+		delete(byFilename, target.Filename)
+	}
+	if len(byFilename) != 0 {
+		return nil, errors.New("release gate receipt includes an unexpected archive")
 	}
 	if len(seed) != mldsa65.SeedSize {
 		return nil, errors.New("invalid ML-DSA-65 seed length")

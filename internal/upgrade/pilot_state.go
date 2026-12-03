@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -286,9 +287,11 @@ func pilotBinaryDigest(path string) (string, error) {
 }
 
 type pilotJournal struct {
-	Before  pilotFloor `json:"before"`
-	After   pilotFloor `json:"after"`
-	Restart bool       `json:"restart"`
+	Before    pilotFloor `json:"before"`
+	After     pilotFloor `json:"after"`
+	Restart   bool       `json:"restart"`
+	Unit      string     `json:"unit,omitempty"`
+	HealthURL string     `json:"health_url,omitempty"`
 }
 
 func (p *Pilot) backupPath(digest string) string {
@@ -311,14 +314,58 @@ func (p *Pilot) backup(f pilotFloor) error {
 	return syncDir(p.dir)
 }
 
+// pruneBackups runs with the staging lock held after the pending journal
+// has been durably removed (or when there is no pending journal).
+func (p *Pilot) pruneBackups(f pilotFloor) error {
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		return err
+	}
+	removed := false
+	for _, entry := range entries {
+		digest, ok := strings.CutPrefix(entry.Name(), "binary-")
+		if !ok || !hexDigest.MatchString(digest) || !entry.Type().IsRegular() ||
+			digest == f.InstalledSHA256 || digest == f.LastKnownGoodSHA256 {
+			continue
+		}
+		if !removed {
+			// Make an earlier journal unlink durable before removing any backup.
+			if err := syncDir(p.dir); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(p.backupPath(digest)); err != nil {
+			return err
+		}
+		removed = true
+	}
+	if removed {
+		return syncDir(p.dir)
+	}
+	return nil
+}
+
+type pilotServiceManager interface {
+	ServiceManager
+	pilotUnit() string
+	VerifyExecutable(context.Context, string) error
+}
+
 func (p *Pilot) recover(ctx context.Context, f pilotFloor, manager ServiceManager, healthURL string) error {
 	var journal pilotJournal
 	err := p.readState("journal.json", &journal)
 	if os.IsNotExist(err) {
-		return nil
+		return p.pruneBackups(f)
 	}
 	if err != nil {
 		return fmt.Errorf("invalid staging journal: %w", err)
+	}
+	if journal.Restart {
+		service, ok := manager.(pilotServiceManager)
+		if !ok || journal.Unit == "" || journal.HealthURL == "" ||
+			service.pilotUnit() != journal.Unit || healthURL != journal.HealthURL {
+			return errors.New("staging recovery requires the unit and health URL recorded in the journal (older journals require administrative recovery)")
+		}
 	}
 	current := p.Config.BinaryPath
 	digest, err := pilotBinaryDigest(current)
@@ -330,9 +377,6 @@ func (p *Pilot) recover(ctx context.Context, f pilotFloor, manager ServiceManage
 			return errors.New("installed binary differs from staging journal")
 		}
 		if journal.Restart {
-			if manager == nil {
-				return errors.New("service manager required for staging recovery")
-			}
 			if err := manager.Stop(ctx); err != nil {
 				return err
 			}
@@ -377,7 +421,10 @@ func (p *Pilot) recover(ctx context.Context, f pilotFloor, manager ServiceManage
 	if err := os.Remove(filepath.Join(p.dir, "journal.json")); err != nil {
 		return err
 	}
-	return syncDir(p.dir)
+	if err := syncDir(p.dir); err != nil {
+		return err
+	}
+	return p.pruneBackups(f)
 }
 
 func startPilotService(ctx context.Context, manager ServiceManager, healthURL, version string) error {
@@ -401,22 +448,23 @@ func (p *Pilot) transact(ctx context.Context, f, next pilotFloor, candidate stri
 	if hash, err := pilotBinaryDigest(stage); err != nil || hash != next.InstalledSHA256 {
 		return errors.New("staged binary digest changed")
 	}
+	journal := pilotJournal{Before: f, After: next, Restart: manager != nil}
 	if manager != nil {
-		if err := manager.IsActive(ctx); err != nil {
+		service, ok := manager.(pilotServiceManager)
+		if !ok || service.pilotUnit() == "" || healthURL == "" {
+			return errors.New("staging updates require a systemd unit and health URL")
+		}
+		if err := service.IsActive(ctx); err != nil {
 			return err
 		}
-		if owner, ok := manager.(interface {
-			VerifyExecutable(context.Context, string) error
-		}); ok {
-			if err := owner.VerifyExecutable(ctx, current); err != nil {
-				return err
-			}
+		if err := service.VerifyExecutable(ctx, current); err != nil {
+			return err
 		}
+		journal.Unit, journal.HealthURL = service.pilotUnit(), healthURL
 	}
 	if err := p.backup(f); err != nil {
 		return err
 	}
-	journal := pilotJournal{Before: f, After: next, Restart: manager != nil}
 	if err := writePilotJSON(p.dir, "journal.json", journal); err != nil {
 		return err
 	}

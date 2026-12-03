@@ -70,22 +70,32 @@ archives. The archive naming convention uses `x86_64` for the Go architecture
 Build the publisher with `GOPROXY=off go build -mod=vendor ./cmd/observe-release`.
 The publisher uses an Ed25519 PKCS#8 key. The offline custodian uses a
 32-byte ML-DSA-65 seed and an independently authenticated approval containing
-`source_revision` followed by `manifest_sha256`. The approval associates
-the reviewed source commit and reviewed manifest bytes. The co-signer checks
-the supplied revision, publisher signature and manifest digest against that
-approval and rehashes each artifact before signing with fresh randomness.
+`source_revision`, `manifest_sha256`, and `gate_sha256` in that order.
+The custodian authenticates the gate output and records the SHA-256 of its
+exact bytes in the approval. Run the gate on every proposed Observe archive
+before submitting the artifacts and receipt to the offline custodian.
 
 ```sh
+scripts/test-pq-staging-pilot.sh --gate gate.json artifact-dir/observe_*.tar.gz
 observe-release sign-ed root.json manifest.json publisher.pkcs8 manifest.ed25519.sig
-observe-release cosign root.json manifest.json manifest.ed25519.sig offline.seed approval.json "$APPROVED_REVISION" artifact-dir manifest.mldsa65.sig
+observe-release cosign root.json manifest.json manifest.ed25519.sig offline.seed approval.json "$APPROVED_REVISION" artifact-dir gate.json manifest.mldsa65.sig
 observe-release verify root.json manifest.json manifest.ed25519.sig manifest.mldsa65.sig
-scripts/test-pq-staging-pilot.sh
 ```
 
-Run the acceptance harness with OpenSSL 3.5 or later and Docker. It creates
-temporary staging keys and runs actual candidate binaries against a loopback
-server in a disposable Linux container. The container uses a fixture systemd
-command and fixture health endpoint for the service transitions.
+The gate installs the exact proposed archive under temporary staging keys,
+checks a valid update, and requires the extracted updater to reject missing
+ML-DSA signatures and version or policy downgrades without changing the
+binary or floor. It writes one receipt per archive with the archive name,
+archive and executable SHA-256 digests, policy version, and pass result.
+The co-signer checks the approved revision, manifest and receipts, verifies
+the publisher signature, and independently rehashes the artifacts and their
+extracted executables before signing.
+
+The updater gate requires OpenSSL 3.5 or later and Docker capable of running
+the target Linux architectures. Stage only Linux archives for this updater
+pilot. The disposable container uses fixture systemd and health endpoints.
+Running the script without arguments runs the broader fixture suite.
+`--host-only` runs the default-installer missing-config regression without Docker.
 
 ## Rotation and recovery
 
@@ -104,4 +114,8 @@ A missing or corrupt floor requires restoring administrator-verified
 state from backup before resuming. Keep a trusted copy of the state,
 including rollback binaries, and the matching installed binary. Preserve
 the pending journal if an update is interrupted so the next invocation
-can reconcile the installed binary and floor.
+can reconcile the installed binary and floor. Resume with the same
+`--service` and `--health-url` used to start the interrupted update.
+Older service journals without these values need administrative recovery.
+After durable reconciliation, Observe retains backup copies referenced by
+the committed floor.

@@ -167,6 +167,9 @@ func extractPilotBinary(input io.Reader, destination string) error {
 	seen := make(map[string]bool)
 	for {
 		h, err := tr.Next()
+		if bounded.N == 0 {
+			return errors.New("staging archive exceeds expansion limit")
+		}
 		if err == io.EOF {
 			break
 		}
@@ -196,6 +199,10 @@ func extractPilotBinary(input io.Reader, destination string) error {
 			return err
 		}
 		_, err = io.Copy(f, tr)
+		if bounded.N == 0 {
+			_ = f.Close()
+			return errors.New("staging archive exceeds expansion limit")
+		}
 		if err = errors.Join(err, f.Close()); err != nil {
 			return err
 		}
@@ -203,8 +210,11 @@ func extractPilotBinary(input io.Reader, destination string) error {
 	if _, err := io.Copy(io.Discard, bounded); err != nil {
 		return err
 	}
-	if bounded.N == 0 || !seen["observe"] {
-		return errors.New("staging archive exceeds expansion limit or lacks observe")
+	if bounded.N == 0 {
+		return errors.New("staging archive exceeds expansion limit")
+	}
+	if !seen["observe"] {
+		return errors.New("staging archive lacks observe")
 	}
 	return nil
 }

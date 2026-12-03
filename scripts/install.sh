@@ -9,6 +9,7 @@ OBSERVE_CHANNEL="${OBSERVE_CHANNEL:-legacy}"
 OBSERVE_PREFIX="${OBSERVE_PREFIX:-/usr/local/bin}"
 OBSERVE_NO_SERVICE="${OBSERVE_NO_SERVICE:-}"
 OBSERVE_HEALTH_URL="${OBSERVE_HEALTH_URL:-http://127.0.0.1:3000/healthz}"
+STAGING_DIRECTORY=/usr/local/libexec/observe-staging
 REPO="useteploy/teploy-observe"
 PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAHzMEb0L9K+7ea7HToYTCLAInCvIaumZ90j6pXGa5Esw=
@@ -223,7 +224,7 @@ check_staging_path() {
 
 case "$OBSERVE_CHANNEL" in
   staging)
-    VERIFIER=/usr/local/libexec/observe-staging/observe-verify
+    VERIFIER=$STAGING_DIRECTORY/observe-verify
     PROVISION='Provision the trusted observe-verify binary, staging root, and floor out of band in /usr/local/libexec/observe-staging. See the staging pilot runbook.'
     [ -f "$VERIFIER" ] && [ -x "$VERIFIER" ] || die "$PROVISION"
     entry=$VERIFIER
@@ -243,8 +244,9 @@ case "$OBSERVE_CHANNEL" in
     exec $SUDO "$VERIFIER" install --version "$OBSERVE_VERSION" --installer "$INSTALLER"
     ;;
   legacy)
-    [ ! -e /usr/local/libexec/observe-staging/config.json ] ||
+    if [ -e "$STAGING_DIRECTORY" ] || [ -L "$STAGING_DIRECTORY" ]; then
       die "This host has a provisioned staging updater. Use the staging installer or observe upgrade."
+    fi
     ;;
   *) die "unsupported OBSERVE_CHANNEL: $OBSERVE_CHANNEL" ;;
 esac
