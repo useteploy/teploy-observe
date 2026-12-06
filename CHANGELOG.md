@@ -4,6 +4,8 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+## v0.2.4 — 2026-12-06
+
 ### Security
 
 - **Dual-signature (Ed25519 + ML-DSA-65) stable releases**: releases ship a
