@@ -4,6 +4,20 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+### Security
+
+- **Backups are always encrypted.** `observe backup` uses
+  `OBSERVE_BACKUP_ENCRYPTION_KEY`, else a key derived from `OBSERVE_SECRET_KEY`
+  (HKDF-SHA256, info `observe-backup-v1`), and refuses to write anything when
+  neither is set. `observe restore` detects the archive format, so plaintext
+  archives taken before this change still restore.
+- **bcrypt cost 12** for stored passwords (was 10). Existing hashes keep
+  verifying and are rehashed at cost 12 on the next successful login, without
+  revoking sessions.
+- **Missing `OBSERVE_JWT_SECRET` is now a startup warning** (was info): the
+  random per-process secret signs everyone out on restart. Observe has no
+  production-mode switch, so it still starts.
+
 ### Changed
 
 - **Helm chart 0.2.3**: bumps `version` and `appVersion` to `0.2.3` while keeping

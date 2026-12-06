@@ -82,7 +82,10 @@ func NewAuthService(db *nucleus.Client, jwtSecret string, logger *slog.Logger) *
 		b := make([]byte, 32)
 		rand.Read(b)
 		jwtSecret = hex.EncodeToString(b)
-		logger.Info("generated random JWT secret (set OBSERVE_JWT_SECRET to persist across restarts)")
+		// Observe has no production-mode switch to refuse start on, so this
+		// is a loud warning rather than a hard failure: every restart signs
+		// out every user, and replicas cannot verify each other's tokens.
+		logger.Warn("SECURITY: OBSERVE_JWT_SECRET is not set — using a random per-process JWT secret. Every restart invalidates all sessions and multiple instances will reject each other's tokens. Set OBSERVE_JWT_SECRET (32+ random characters, e.g. `openssl rand -hex 32`) for any real deployment.")
 	}
 	return &AuthService{
 		db:        db,
@@ -270,15 +273,39 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (str
 		// Run a bcrypt comparison against a fixed dummy hash even when the
 		// user doesn't exist, so the response time doesn't leak username
 		// existence.
-		checkPassword(password, dummyBcryptHash)
+		checkPassword(password, missHash())
 		return "", fmt.Errorf("auth: invalid credentials")
 	}
 
 	if !checkPassword(password, p.PasswordHash) {
 		return "", fmt.Errorf("auth: invalid credentials")
 	}
+	s.upgradeHash(ctx, p.ID, p.PasswordHash, password)
 
 	return s.GenerateToken(p.ID, p.Username, p.Role, p.TokenVersion)
+}
+
+// upgradeHash rehashes a just-verified password whose stored hash is below
+// principals.BcryptCost. Best effort: a failure only logs (the old hash keeps
+// working and the next login retries), and token_version is left alone so no
+// session is revoked.
+func (s *AuthService) upgradeHash(ctx context.Context, id, oldHash, password string) {
+	cost, err := bcrypt.Cost([]byte(oldHash))
+	if err != nil || cost >= principals.BcryptCost {
+		return
+	}
+	newHash, err := hashPassword(password)
+	if err != nil {
+		s.logger.Warn("auth: password rehash failed", "err", err)
+		return
+	}
+	s.credentialMu.Lock()
+	defer s.credentialMu.Unlock()
+	if err := s.store.RehashPassword(ctx, id, oldHash, newHash); err != nil {
+		s.logger.Warn("auth: storing rehashed password failed", "err", err)
+		return
+	}
+	s.logger.Info("auth: upgraded password hash", "from_cost", cost, "to_cost", principals.BcryptCost)
 }
 
 // HasAdminUsers reports whether at least one local principal exists. The
@@ -405,13 +432,22 @@ func (s *AuthService) releaseBootstrapClaim(reason string) {
 	}
 }
 
-// dummyBcryptHash is a valid bcrypt hash (of a random string) used to spend the
-// same CPU on a nonexistent-user login as a real one, removing the timing
-// side-channel that would otherwise reveal which usernames exist.
-const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMye1J7.6FkVqI3rR0pQ1bQ8XfQ9qK0e2C"
+// missHash returns a bcrypt hash (of a random string) at the current
+// principals.BcryptCost, compared against on a nonexistent-user login so it
+// spends the same CPU as a real one, removing the timing side-channel that
+// would otherwise reveal which usernames exist. Built once, lazily.
+var missHash = sync.OnceValue(func() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	h, err := bcrypt.GenerateFromPassword([]byte(hex.EncodeToString(b)), principals.BcryptCost)
+	if err != nil {
+		return "$2a$10$N9qo8uLOickgx2ZMRZoMye1J7.6FkVqI3rR0pQ1bQ8XfQ9qK0e2C"
+	}
+	return string(h)
+})
 
 func hashPassword(password string) (string, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), principals.BcryptCost)
 	if err != nil {
 		return "", fmt.Errorf("auth: hash password: %w", err)
 	}

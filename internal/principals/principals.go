@@ -24,6 +24,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"sync"
@@ -278,6 +279,33 @@ func (s *Store) ReplacePassword(ctx context.Context, id, expectHash, newHash str
 		return nil
 	})
 }
+
+// BcryptCost is the work factor for every stored local password hash (auth
+// and platform both hash through it). Hashes stored at a lower cost still
+// verify and are upgraded on the next successful login (RehashPassword). A
+// var only so tests can lower it.
+var BcryptCost = 12
+
+// RehashPassword replaces the stored hash with an equivalent one at a higher
+// bcrypt cost after a successful login. The password itself is unchanged, so
+// token_version is NOT bumped (no session is revoked). expectHash is the hash
+// the login verified against; if the row moved meanwhile (a concurrent
+// password change), the rehash is skipped, never written over it.
+func (s *Store) RehashPassword(ctx context.Context, id, expectHash, newHash string) error {
+	_, err := s.replace(ctx, id, func(p *Principal) error {
+		if p.PasswordHash != expectHash {
+			return errRehashStale
+		}
+		p.PasswordHash = newHash
+		return nil
+	})
+	if errors.Is(err, errRehashStale) {
+		return nil
+	}
+	return err
+}
+
+var errRehashStale = errors.New("principals: password changed since login; rehash skipped")
 
 // RevokeSessions bumps token_version without touching any credential, killing
 // every outstanding JWT for the principal (audit F05's admin operation - the

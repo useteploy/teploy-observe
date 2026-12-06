@@ -49,12 +49,22 @@ What is **not** in it, and must be backed up separately:
 ## Encryption
 
 Archives contain password hashes, API keys, integration and webhook secrets
-and share tokens as plaintext JSON. Set `OBSERVE_BACKUP_ENCRYPTION_KEY` to
-wrap the whole archive in AES-256-GCM (chunked, 64 KiB per chunk, magic header
-`OBSBKv1`):
+and share tokens, so `observe backup` always encrypts: the whole archive is
+wrapped in AES-256-GCM (chunked, 64 KiB per chunk, magic header `OBSBKv1`).
+The key is, in order:
+
+1. `OBSERVE_BACKUP_ENCRYPTION_KEY` — standard base64 of exactly 32 random
+   bytes, or
+2. derived from `OBSERVE_SECRET_KEY` with HKDF-SHA256 (info
+   `observe-backup-v1`), so an instance that already has a master key needs
+   no new secret.
+
+With neither set, `observe backup` refuses (exit 1) and writes nothing. A
+malformed `OBSERVE_BACKUP_ENCRYPTION_KEY` is also a hard error, never a
+fallback.
 
 ```bash
-export OBSERVE_BACKUP_ENCRYPTION_KEY="$(openssl rand -base64 32)"   # 32 raw bytes, standard base64
+export OBSERVE_BACKUP_ENCRYPTION_KEY="$(openssl rand -base64 32)"   # optional if OBSERVE_SECRET_KEY is set
 observe backup > observe-$(date +%F).obsbk
 ```
 
@@ -62,16 +72,22 @@ Encryption happens inside `observe backup`, so its output is already
 ciphertext and will not compress; compress nothing (or use a filesystem that
 does).
 
-With the variable unset, `observe backup` writes a plaintext archive and logs
-a warning. A malformed key is a hard error (exit 1). Restore needs the **same**
-variable set to decrypt; losing the key loses the backup. An encrypted archive cannot be read without it.
+Restore needs the **same** key: the same `OBSERVE_BACKUP_ENCRYPTION_KEY`, or,
+for an archive taken under the derived key, the same `OBSERVE_SECRET_KEY`
+(with `OBSERVE_BACKUP_ENCRYPTION_KEY` unset). Losing the key loses the backup.
+Rotating `OBSERVE_SECRET_KEY` changes the derived key, so keep the old value
+for archives taken before the rotation. Plaintext archives taken before
+encryption became mandatory still restore: restore reads the header and only
+decrypts when it finds `OBSBKv1`.
 
 ## Restore
 
 ```bash
 zstdcat observe-2026-04-17.tar.zst | observe restore
-# encrypted:
+# encrypted (every archive since encryption became mandatory):
 OBSERVE_BACKUP_ENCRYPTION_KEY=... observe restore < observe-2026-04-17.obsbk
+# or, for an archive taken under the derived key:
+OBSERVE_SECRET_KEY=... observe restore < observe-2026-04-17.obsbk
 ```
 
 Behaviour (`internal/backup/restore.go`):

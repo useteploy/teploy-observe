@@ -63,14 +63,26 @@ const restoreBatchSize = 500
 // entry) are left untouched, matching the pre-v2 behavior — a backup taken
 // with a subset of tables, or an older/newer manifest, restores what it has.
 func Restore(ctx context.Context, db *nucleus.Client, r io.Reader) error {
-	return RestoreWithKey(ctx, db, r, nil)
+	key, _, err := ResolveBackupKey()
+	if err != nil && !errors.Is(err, ErrNoBackupKey) {
+		return err
+	}
+	return RestoreWithKey(ctx, db, r, key)
 }
 
-// RestoreWithKey is Restore plus an optional decryption key — see
-// LoadBackupEncryptionKey and DumpWithKey. When key is nil the archive is
-// read as plaintext, identical to Restore.
+// RestoreWithKey is Restore with an explicit decryption key — see
+// ResolveBackupKey. The archive's own header decides the format: an encrypted
+// archive (OBSBKv1 magic) needs key; anything else is read as a pre-mandatory
+// plaintext archive, so old backups keep restoring. key may be nil when only
+// plaintext archives are expected.
 func RestoreWithKey(ctx context.Context, db *nucleus.Client, r io.Reader, key []byte) error {
-	if key != nil {
+	br := bufio.NewReader(r)
+	header, _ := br.Peek(len(backupEncMagic))
+	r = br
+	if IsEncryptedArchive(header) {
+		if key == nil {
+			return fmt.Errorf("decrypting backup: the archive is encrypted but no key is configured — set OBSERVE_BACKUP_ENCRYPTION_KEY, or the OBSERVE_SECRET_KEY the backup was taken under")
+		}
 		dr, err := newDecryptReader(r, key)
 		if err != nil {
 			return fmt.Errorf("decrypting backup: %w", err)
