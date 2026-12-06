@@ -51,13 +51,26 @@ func ApplyWithAdoption(ctx context.Context, db *nucleus.Client) (*nucleus.Migrat
 	if err != nil {
 		return nil, err
 	}
+	// Put back ledger rows a Nucleus restart lost (see ledger_mirror.go)
+	// before the runner decides what is unapplied.
+	if _, err := restoreLedgerFromMirror(ctx, db, migrations); err != nil {
+		return nil, err
+	}
 	err = db.Migrate(ctx, migrations)
-	if err == nil || !strings.Contains(err.Error(), legacyHistoryRefusal) {
+	if err == nil {
+		syncLedgerMirror(ctx, db)
+		return nil, nil
+	}
+	if !strings.Contains(err.Error(), legacyHistoryRefusal) {
 		return nil, err
 	}
 	report, err := db.AdoptMigrations(ctx, migrations)
 	if err != nil {
 		return nil, fmt.Errorf("adopt legacy migration history: %w", err)
 	}
-	return report, db.Migrate(ctx, migrations)
+	if err := db.Migrate(ctx, migrations); err != nil {
+		return report, err
+	}
+	syncLedgerMirror(ctx, db)
+	return report, nil
 }
