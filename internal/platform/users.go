@@ -75,7 +75,7 @@ func normalizeRole(role string) string {
 // The username must be unique among local principals; a duplicate would
 // leave one of the two passwords silently dead now that both authenticate.
 func (s *UserService) Create(ctx context.Context, username, email, password, role, invitedBy string) (*User, error) {
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), principals.BcryptCost)
 	if err != nil {
 		return nil, fmt.Errorf("hash password: %w", err)
 	}

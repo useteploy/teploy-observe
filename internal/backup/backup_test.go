@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -53,7 +54,7 @@ func TestDump_WritesManifestAndResults(t *testing.T) {
 	defer db.Close()
 
 	var arch bytes.Buffer
-	if err := DumpWithLog(ctx, db, &arch, os.Stderr); err != nil {
+	if err := dumpPlaintextForTest(ctx, db, &arch, os.Stderr); err != nil {
 		t.Fatalf("dump: %v", err)
 	}
 
@@ -158,4 +159,11 @@ func TestRestore_LenientEraEmptyJSONB(t *testing.T) {
 	if len(got) == 0 || got[0].N != "1" {
 		t.Fatalf("restored row not found with NULL contexts (got %+v)", got)
 	}
+}
+
+// dumpPlaintextForTest writes the bare tar stream. The live tests inspect the
+// archive's entries directly; production dumps are always encrypted (and
+// Restore still reads this legacy plaintext form).
+func dumpPlaintextForTest(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io.Writer) error {
+	return dumpTar(ctx, db, w, errLog, nil)
 }

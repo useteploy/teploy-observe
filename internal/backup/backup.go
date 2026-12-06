@@ -205,9 +205,10 @@ const resultsName = "observe-backup-results.json"
 const manifestName = "observe-backup.json"
 const manifestVersion = 1
 
-// Dump streams a tar archive of every configured table to w.
-// Caller is responsible for closing w. Per-table errors are written to errLog
-// (pass io.Discard to silence them).
+// Dump streams an encrypted tar archive of every configured table to w,
+// under the key ResolveBackupKey finds in the environment (no key: nothing is
+// written, ErrNoBackupKey). Caller is responsible for closing w. Per-table
+// errors are written to errLog (pass io.Discard to silence them).
 func Dump(ctx context.Context, db *nucleus.Client, w io.Writer) error {
 	return DumpWithLog(ctx, db, w, io.Discard)
 }
@@ -215,13 +216,16 @@ func Dump(ctx context.Context, db *nucleus.Client, w io.Writer) error {
 // DumpWithLog is Dump plus a stream to record per-table errors for
 // diagnostics (backup-to-stdout keeps stdout for tar data).
 func DumpWithLog(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io.Writer) error {
-	return DumpWithKey(ctx, db, w, errLog, nil)
+	key, _, err := ResolveBackupKey()
+	if err != nil {
+		return err
+	}
+	return DumpWithKey(ctx, db, w, errLog, key)
 }
 
-// DumpWithKey is DumpWithLog plus optional at-rest encryption. When key is
-// nil the archive is plaintext, identical to DumpWithLog. When key is set
-// (see LoadBackupEncryptionKey), the tar stream is wrapped in AES-256-GCM
-// chunked encryption — see crypto.go.
+// DumpWithKey is DumpWithLog with an explicit key. Encryption is mandatory:
+// a nil key returns ErrPlaintextBackupRefused before anything is written. The
+// tar stream is wrapped in AES-256-GCM chunked encryption — see crypto.go.
 func DumpWithKey(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io.Writer, key []byte) error {
 	return DumpWithOptions(ctx, db, w, errLog, key, nil)
 }
@@ -229,18 +233,18 @@ func DumpWithKey(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io
 // DumpWithOptions is DumpWithKey plus the non-secret audit-key
 // availability fingerprint for the manifest (TO-045).
 func DumpWithOptions(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io.Writer, key []byte, auditKey *AuditKeyInfo) error {
-	if key != nil {
-		ew, err := newEncryptWriter(w, key)
-		if err != nil {
-			return fmt.Errorf("setting up backup encryption: %w", err)
-		}
-		if err := dumpTar(ctx, db, ew, errLog, auditKey); err != nil {
-			_ = ew.Close()
-			return err
-		}
-		return ew.Close()
+	if key == nil {
+		return ErrPlaintextBackupRefused
 	}
-	return dumpTar(ctx, db, w, errLog, auditKey)
+	ew, err := newEncryptWriter(w, key)
+	if err != nil {
+		return fmt.Errorf("setting up backup encryption: %w", err)
+	}
+	if err := dumpTar(ctx, db, ew, errLog, auditKey); err != nil {
+		_ = ew.Close()
+		return err
+	}
+	return ew.Close()
 }
 
 func dumpTar(ctx context.Context, db *nucleus.Client, w io.Writer, errLog io.Writer, auditKey *AuditKeyInfo) (retErr error) {

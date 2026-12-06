@@ -423,8 +423,9 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `OBSERVE_INGEST_ADDR` | (unset) | Optional second bind address serving ONLY telemetry-write endpoints (e.g. `:3001`). This is the port to expose publicly; the dashboard does not listen on it. |
 | `OBSERVE_PUBLIC_URL` | (unset) | External base URL (`https://observe.example.com`) used for SSO metadata and generated links. Falls back to the request's Host header, which a client can spoof — set it whenever the instance is reachable by a name. |
 | `OBSERVE_NUCLEUS_URL` | `postgres://localhost:5432/observe` | Nucleus connection. |
-| `OBSERVE_JWT_SECRET` | (random) | JWT signing secret — set in prod to persist sessions across restarts. |
-| `OBSERVE_SECRET_KEY` | (unset) | Master key for encrypting stored secrets (LLM API key, S3/R2 credentials) at rest; required to configure those features. |
+| `OBSERVE_JWT_SECRET` | (random) | JWT signing secret — set it for any real deployment; unset logs a startup warning and signs everyone out on every restart. |
+| `OBSERVE_SECRET_KEY` | (unset) | Master key for encrypting stored secrets (LLM API key, S3/R2 credentials) at rest; required to configure those features. Backups derive their key from it when `OBSERVE_BACKUP_ENCRYPTION_KEY` is unset. |
+| `OBSERVE_BACKUP_ENCRYPTION_KEY` | (unset) | Backup key, base64 of 32 bytes. Backups are always encrypted and refuse to run without this or `OBSERVE_SECRET_KEY`. |
 | `OBSERVE_ADMIN_USER` | `admin` | Bootstrap admin username. |
 | `OBSERVE_ADMIN_PASSWORD` | (unset) | Bootstrap admin password; unset means no default — the `/setup` wizard creates the account on first visit. |
 | `OBSERVE_SESSION_SALT` | (random) | Session-ID hashing salt — set it to keep session/visitor IDs stable across restarts. |

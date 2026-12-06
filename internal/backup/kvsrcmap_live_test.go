@@ -88,7 +88,7 @@ func TestBackupRestore_KVSrcmapRoundTripLive(t *testing.T) {
 	}
 
 	var arch bytes.Buffer
-	if err := DumpWithLog(ctx, db, &arch, os.Stderr); err != nil {
+	if err := dumpPlaintextForTest(ctx, db, &arch, os.Stderr); err != nil {
 		t.Fatalf("dump: %v", err)
 	}
 	manifest := readManifest(t, &arch)
@@ -192,7 +192,7 @@ func TestBackupRestore_KVSrcmapEmptyNamespace(t *testing.T) {
 	defer db.Close()
 
 	var arch bytes.Buffer
-	if err := DumpWithLog(ctx, db, &arch, io.Discard); err != nil {
+	if err := dumpPlaintextForTest(ctx, db, &arch, io.Discard); err != nil {
 		t.Fatalf("dump: %v", err)
 	}
 	manifest := readManifest(t, &arch)
