@@ -157,7 +157,7 @@ func TestDump_LeaseConsistentMomentUnderConcurrentWrites(t *testing.T) {
 	var arch bytes.Buffer
 	dumpErr := make(chan error, 1)
 	go func() {
-		dumpErr <- DumpWithLog(ctx, db, &arch, io.Discard)
+		dumpErr <- dumpPlaintextForTest(ctx, db, &arch, io.Discard)
 	}()
 	// Stop the writer only after the dump has fully released the lease.
 	if err := <-dumpErr; err != nil {
@@ -301,7 +301,7 @@ func TestDump_KVSrcmapChurnConvergesUnderPinnedReads(t *testing.T) {
 	// Let the churn establish itself, then take the dump.
 	time.Sleep(200 * time.Millisecond)
 	var arch bytes.Buffer
-	err = DumpWithLog(ctx, db, &arch, io.Discard)
+	err = dumpPlaintextForTest(ctx, db, &arch, io.Discard)
 	close(stop)
 	wg.Wait()
 

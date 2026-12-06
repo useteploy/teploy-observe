@@ -1890,10 +1890,16 @@ Env vars:
   OBSERVE_LOG_ROUTES           "1" prints the route table at startup
   OBSERVE_NUCLEUS_URL          Nucleus/Postgres DSN
   OBSERVE_DATA_DIR             Data directory (PID file, WAL queue)
-  OBSERVE_JWT_SECRET           JWT signing secret (required in prod)
+  OBSERVE_JWT_SECRET           JWT signing secret (set it for any real
+                               deployment; unset = random per restart,
+                               warned at startup)
   OBSERVE_SECRET_KEY           Master key for encrypting stored secrets
                                (LLM API key, S3/R2 credentials) at rest;
-                               required to configure those features
+                               required to configure those features. Backups
+                               derive their key from it when
+                               OBSERVE_BACKUP_ENCRYPTION_KEY is unset
+  OBSERVE_BACKUP_ENCRYPTION_KEY  Backup key (base64 of 32 bytes); backups
+                               refuse to run without it or OBSERVE_SECRET_KEY
   OBSERVE_ADMIN_USER           First-boot admin username (default: admin)
   OBSERVE_ADMIN_PASSWORD       First-boot admin password; unset means no
                                default — the /setup wizard creates the
@@ -1927,19 +1933,16 @@ func runBackup(cfg config.Config, logger *slog.Logger) {
 	defer db.Close()
 
 	ctx := context.Background()
-	// Audit F42: honor the documented OBSERVE_BACKUP_ENCRYPTION_KEY. The
-	// CLI used the nil-key wrappers, so an operator who configured the key
-	// still got a PLAINTEXT archive containing password hashes, API keys
-	// and tokens. A malformed configured key fails loudly here, before any
-	// output is produced; no key is an explicit warned plaintext backup.
-	key, err := backup.LoadBackupEncryptionKey()
+	// Backups are always encrypted: OBSERVE_BACKUP_ENCRYPTION_KEY, else a
+	// key derived from OBSERVE_SECRET_KEY. With neither (or a malformed
+	// explicit key) this fails before any output is produced — an archive
+	// of password hashes, API keys and tokens is never written in plaintext.
+	key, keySource, err := backup.ResolveBackupKey()
 	if err != nil {
-		logger.Error("invalid backup encryption configuration", "err", err)
+		logger.Error("backup refused", "err", err)
 		os.Exit(1)
 	}
-	if key == nil {
-		logger.Warn("backup is unencrypted and contains sensitive data — set OBSERVE_BACKUP_ENCRYPTION_KEY")
-	}
+	logger.Info("backup encrypted (AES-256-GCM)", "key", keySource)
 	// TO-045: record the audit signing key's NON-SECRET fingerprint in
 	// the manifest so a restore onto a fresh machine knows the archive's
 	// keyed audit history needs data/audit.key (or its OBSERVE_AUDIT_KEYRING
@@ -1997,11 +2000,12 @@ func runRestore(cfg config.Config, logger *slog.Logger) {
 	defer db.Close()
 
 	ctx := context.Background()
-	// Audit F42: select the encrypted reader when a key is configured —
-	// Restore previously never decrypted, so a correctly-taken encrypted
-	// backup could not be restored through the documented path.
-	key, err := backup.LoadBackupEncryptionKey()
-	if err != nil {
+	// The archive header decides: an encrypted archive needs the key
+	// (OBSERVE_BACKUP_ENCRYPTION_KEY, else derived from OBSERVE_SECRET_KEY);
+	// an old plaintext archive restores without one. A malformed explicit
+	// key is still a hard error.
+	key, _, err := backup.ResolveBackupKey()
+	if err != nil && !errors.Is(err, backup.ErrNoBackupKey) {
 		logger.Error("invalid backup encryption configuration", "err", err)
 		os.Exit(1)
 	}

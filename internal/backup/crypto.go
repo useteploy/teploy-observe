@@ -3,7 +3,9 @@ package backup
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -13,13 +15,17 @@ import (
 )
 
 // Backup archives contain password hashes, API keys, integration secrets,
-// webhook secrets, and share tokens as plaintext JSON. Setting
-// OBSERVE_BACKUP_ENCRYPTION_KEY wraps the archive in AES-256-GCM, chunked so
-// memory stays bounded on arbitrarily large backups (a single GCM seal over
-// the whole archive would mean buffering it all in memory first, defeating
-// the point of streaming dumps/restores). Unset by default — existing
-// plaintext backups keep working unchanged; DumpWithLog logs a one-time
-// reminder that backups are unencrypted so this isn't a silent gap.
+// webhook secrets, and share tokens as plaintext JSON, so encryption is
+// mandatory: every archive is wrapped in AES-256-GCM, chunked so memory stays
+// bounded on arbitrarily large backups (a single GCM seal over the whole
+// archive would mean buffering it all in memory first, defeating the point
+// of streaming dumps/restores).
+//
+// The key is OBSERVE_BACKUP_ENCRYPTION_KEY when set; otherwise it is derived
+// from OBSERVE_SECRET_KEY with HKDF-SHA256 (info "observe-backup-v1"), so an
+// instance that already has a master key gets encrypted backups with no new
+// secret to manage. With neither set, no backup is written. Restore still
+// reads old plaintext archives: it detects the encryption header.
 
 const (
 	backupEncMagic     = "OBSBKv1\x00"
@@ -27,27 +33,69 @@ const (
 	backupEncNonceSize = 12        // AES-GCM standard nonce size
 	backupEncKeySize   = 32        // AES-256
 	backupEncPrefixLen = 8         // random bytes of the nonce, generated per-archive
+
+	// backupKeyHKDFInfo is the HKDF info label for the key derived from
+	// OBSERVE_SECRET_KEY. Changing it orphans every archive written under it.
+	backupKeyHKDFInfo = "observe-backup-v1"
 )
 
-// LoadBackupEncryptionKey reads OBSERVE_BACKUP_ENCRYPTION_KEY: standard
-// base64 encoding of exactly 32 raw bytes (an AES-256 key). Returns (nil,
-// nil) when the env var is unset — backups are then plaintext, the same as
-// before this option existed. Returns an error when the env var is set but
-// malformed, so a broken key is a loud, immediate failure rather than a
-// silent fallback to plaintext.
-func LoadBackupEncryptionKey() ([]byte, error) {
-	raw := os.Getenv("OBSERVE_BACKUP_ENCRYPTION_KEY")
-	if raw == "" {
-		return nil, nil
+// Key sources reported by ResolveBackupKey.
+const (
+	KeySourceExplicit = "OBSERVE_BACKUP_ENCRYPTION_KEY"
+	KeySourceDerived  = "OBSERVE_SECRET_KEY (HKDF-SHA256, observe-backup-v1)"
+)
+
+// ErrNoBackupKey means neither key variable is set, so no backup may be written.
+var ErrNoBackupKey = errors.New("backups must be encrypted, but no key is configured: set OBSERVE_BACKUP_ENCRYPTION_KEY (base64 of 32 random bytes, e.g. `openssl rand -base64 32`) or OBSERVE_SECRET_KEY (the backup key is then derived from it); no backup was written")
+
+// ErrPlaintextBackupRefused is returned by the dump functions when called
+// without a key: a plaintext archive is never written.
+var ErrPlaintextBackupRefused = errors.New("refusing to write an unencrypted backup: an encryption key is required")
+
+// ResolveBackupKey returns the archive key and where it came from:
+// OBSERVE_BACKUP_ENCRYPTION_KEY (standard base64 of exactly 32 bytes) when
+// set, else a key derived from OBSERVE_SECRET_KEY via HKDF-SHA256 with info
+// "observe-backup-v1". A malformed explicit key is an error, never a silent
+// fallback. With neither set it returns ErrNoBackupKey.
+func ResolveBackupKey() (key []byte, source string, err error) {
+	if raw := os.Getenv("OBSERVE_BACKUP_ENCRYPTION_KEY"); raw != "" {
+		key, err := base64.StdEncoding.DecodeString(raw)
+		if err != nil {
+			return nil, "", fmt.Errorf("OBSERVE_BACKUP_ENCRYPTION_KEY: invalid base64: %w", err)
+		}
+		if len(key) != backupEncKeySize {
+			return nil, "", fmt.Errorf("OBSERVE_BACKUP_ENCRYPTION_KEY: must decode to %d bytes (AES-256), got %d", backupEncKeySize, len(key))
+		}
+		return key, KeySourceExplicit, nil
 	}
-	key, err := base64.StdEncoding.DecodeString(raw)
+	if secret := os.Getenv("OBSERVE_SECRET_KEY"); secret != "" {
+		key, err := deriveBackupKey(secret)
+		if err != nil {
+			return nil, "", err
+		}
+		return key, KeySourceDerived, nil
+	}
+	return nil, "", ErrNoBackupKey
+}
+
+func deriveBackupKey(secret string) ([]byte, error) {
+	key, err := hkdf.Key(sha256.New, []byte(secret), nil, backupKeyHKDFInfo, backupEncKeySize)
 	if err != nil {
-		return nil, fmt.Errorf("OBSERVE_BACKUP_ENCRYPTION_KEY: invalid base64: %w", err)
-	}
-	if len(key) != backupEncKeySize {
-		return nil, fmt.Errorf("OBSERVE_BACKUP_ENCRYPTION_KEY: must decode to %d bytes (AES-256), got %d", backupEncKeySize, len(key))
+		return nil, fmt.Errorf("deriving the backup key from OBSERVE_SECRET_KEY: %w", err)
 	}
 	return key, nil
+}
+
+// LoadBackupEncryptionKey is ResolveBackupKey without the source.
+func LoadBackupEncryptionKey() ([]byte, error) {
+	key, _, err := ResolveBackupKey()
+	return key, err
+}
+
+// IsEncryptedArchive reports whether header (the first bytes of an archive)
+// carries the encrypted-backup magic.
+func IsEncryptedArchive(header []byte) bool {
+	return len(header) >= len(backupEncMagic) && string(header[:len(backupEncMagic)]) == backupEncMagic
 }
 
 // encryptWriter wraps an io.Writer, encrypting everything written to it in
@@ -188,7 +236,7 @@ func newDecryptReader(r io.Reader, key []byte) (*decryptReader, error) {
 		return nil, fmt.Errorf("reading encryption header: %w", err)
 	}
 	if string(magic) != backupEncMagic {
-		return nil, errors.New("not an encrypted observe backup (bad magic) — check OBSERVE_BACKUP_ENCRYPTION_KEY is set correctly and the archive is actually encrypted")
+		return nil, errors.New("not an encrypted observe backup (bad magic) — check the archive is actually an encrypted observe backup")
 	}
 	prefix := make([]byte, backupEncPrefixLen)
 	if _, err := io.ReadFull(r, prefix); err != nil {
