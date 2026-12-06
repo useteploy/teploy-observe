@@ -78,7 +78,7 @@ func TestPilotTransactionAndRollback(t *testing.T) {
 	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hash, err := pilotBinaryDigest(p.Config.BinaryPath)
 		if err != nil {
-			http.Error(w, "missing", 503)
+			http.Error(w, "missing", http.StatusServiceUnavailable)
 			return
 		}
 		v := before.Version

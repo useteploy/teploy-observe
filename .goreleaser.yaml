@@ -42,6 +42,9 @@ checksum:
 # does not add it to the signed checksum manifest. The README verifies this
 # entry before executing the installer.
 release:
+  # Draft until the offline ML-DSA-65 custodian has gated, co-signed and
+  # published it (scripts/cosign-stable-release.sh).
+  draft: true
   extra_files:
     - glob: ./scripts/install.sh
 

@@ -23,7 +23,13 @@ const (
 	ManifestContext = "teploy-observe-manifest-v1"
 	PilotProduct    = "teploy-observe"
 	PilotChannel    = "staging"
-	PilotPolicy     = 1
+	// StableChannel is the production channel. Its root is embedded in default
+	// builds; manifests carry a longer validity window because they are
+	// co-signed once per release by the offline ML-DSA-65 custodian.
+	StableChannel = "stable"
+	PilotPolicy   = 1
+	// stableValidity bounds issued_at..expires_at for stable manifests.
+	stableValidity = 3 * 366 * 24 * time.Hour
 )
 
 type Manifest struct {
@@ -126,14 +132,42 @@ func decodeMLDSASPKI(der []byte) (*mldsa65.PublicKey, error) {
 	return key, key.UnmarshalBinary(info.PublicKey.Bytes)
 }
 
+// ParsePilotRoot parses a staging root bundle.
 func ParsePilotRoot(data []byte) (*PilotRoot, error) {
+	return parseRoot(data, PilotChannel)
+}
+
+// ParseStableRoot parses a production (stable channel) root bundle.
+func ParseStableRoot(data []byte) (*PilotRoot, error) {
+	return parseRoot(data, StableChannel)
+}
+
+// ParseReleaseRoot parses a root bundle for either channel. It is used by the
+// publishing tools, which operate on whichever root they are handed.
+func ParseReleaseRoot(data []byte) (*PilotRoot, error) {
+	if root, err := parseRoot(data, StableChannel); err == nil {
+		return root, nil
+	}
+	return parseRoot(data, PilotChannel)
+}
+
+// Fingerprint is the lowercase hex SHA-256 of the exact root bytes.
+func (r *PilotRoot) Fingerprint() string { return r.fingerprint }
+
+// Channel is the release channel the root authorizes.
+func (r *PilotRoot) Channel() string { return r.bundle.Channel }
+
+// Ed25519Key is the active Ed25519 publisher key.
+func (r *PilotRoot) Ed25519Key() ed25519.PublicKey { return r.ed }
+
+func parseRoot(data []byte, channel string) (*PilotRoot, error) {
 	root := &PilotRoot{fingerprint: Digest(data)}
 	if err := decodeCanonical(data, &root.bundle); err != nil {
 		return nil, fmt.Errorf("invalid staging root: %w", err)
 	}
 	b := root.bundle
-	if b.Product != PilotProduct || b.Channel != PilotChannel || b.RootEpoch == 0 || b.PolicyFloor != PilotPolicy {
-		return nil, errors.New("unsupported staging root")
+	if b.Product != PilotProduct || b.Channel != channel || b.RootEpoch == 0 || b.PolicyFloor != PilotPolicy {
+		return nil, fmt.Errorf("unsupported %s root", channel)
 	}
 	seen := make(map[string]bool)
 	for _, entry := range b.Keys {
@@ -174,7 +208,7 @@ func ParsePilotRoot(data []byte) (*PilotRoot, error) {
 		}
 	}
 	if root.ed == nil || root.pq == nil {
-		return nil, errors.New("staging root requires both active keys")
+		return nil, fmt.Errorf("%s root requires both active keys", b.Channel)
 	}
 	return root, nil
 }
@@ -205,15 +239,15 @@ func (r *PilotRoot) parseManifest(data []byte, now time.Time) (Manifest, error) 
 	if err := decodeCanonical(data, &m); err != nil {
 		return m, err
 	}
-	if m.Schema != ManifestSchema || m.Product != PilotProduct || m.Channel != PilotChannel ||
+	if m.Schema != ManifestSchema || m.Product != PilotProduct || m.Channel != r.bundle.Channel ||
 		m.Sequence == 0 || m.PolicyVersion != PilotPolicy || m.PolicyVersion < r.bundle.PolicyFloor ||
 		m.Signers != r.signers {
-		return m, errors.New("invalid staging manifest scope, sequence, policy, or signers")
+		return m, fmt.Errorf("invalid %s manifest scope, sequence, policy, or signers", r.bundle.Channel)
 	}
 	if _, err := parsePilotVersion(m.Version); err != nil {
 		return m, err
 	}
-	if err := m.checkFreshness(now); err != nil {
+	if err := m.checkFreshness(now, r.bundle.Channel); err != nil {
 		return m, err
 	}
 	seen := make(map[string]bool)
@@ -255,7 +289,7 @@ func (t Target) isObserveArchive() bool {
 	return strings.HasPrefix(t.Filename, "observe_") && strings.HasSuffix(t.Filename, ".tar.gz")
 }
 
-func (m Manifest) checkFreshness(now time.Time) error {
+func (m Manifest) checkFreshness(now time.Time, channel string) error {
 	issued, err := utcSecond(m.IssuedAt)
 	if err != nil {
 		return err
@@ -264,8 +298,12 @@ func (m Manifest) checkFreshness(now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if !expires.After(issued) || !expires.After(now) || issued.After(now.Add(5*time.Minute)) || expires.Sub(issued) > 7*24*time.Hour {
-		return errors.New("staging manifest violates freshness policy")
+	window := 7 * 24 * time.Hour
+	if channel == StableChannel {
+		window = stableValidity
+	}
+	if !expires.After(issued) || !expires.After(now) || issued.After(now.Add(5*time.Minute)) || expires.Sub(issued) > window {
+		return fmt.Errorf("%s manifest violates freshness policy", channel)
 	}
 	return nil
 }

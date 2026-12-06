@@ -14,7 +14,8 @@ import (
 	"github.com/useteploy/teploy-observe/internal/upgrade"
 )
 
-const usage = "usage: observe-release sign-ed ROOT MANIFEST PKCS8 OUTPUT\n" +
+const usage = "usage: observe-release manifest ROOT VERSION ARTIFACT_DIR OUTPUT\n" +
+	"       observe-release sign-ed ROOT MANIFEST PKCS8 OUTPUT\n" +
 	"       observe-release cosign ROOT MANIFEST ED_SIGNATURE SEED APPROVAL REVISION ARTIFACT_DIR GATE_RECEIPTS OUTPUT\n" +
 	"       observe-release verify ROOT MANIFEST ED_SIGNATURE PQ_SIGNATURE"
 
@@ -49,7 +50,7 @@ func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
-	count := map[string]int{"sign-ed": 5, "cosign": 10, "verify": 5}
+	count := map[string]int{"manifest": 5, "sign-ed": 5, "cosign": 10, "verify": 5}
 	if len(args) != count[args[0]] {
 		return errors.New(usage)
 	}
@@ -57,9 +58,16 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
-	root, err := upgrade.ParsePilotRoot(rootData)
+	root, err := upgrade.ParseReleaseRoot(rootData)
 	if err != nil {
 		return err
+	}
+	if args[0] == "manifest" {
+		raw, err := root.BuildManifest(args[2], args[3], time.Now())
+		if err != nil {
+			return err
+		}
+		return writeSignature(args[4], raw)
 	}
 	manifest, err := read(args[2])
 	if err != nil {

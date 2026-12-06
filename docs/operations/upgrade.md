@@ -56,7 +56,8 @@ checksum signature. For staging installs, use the provisioned `observe-verify`
 Go verifier with its pinned root and run the installer with
 `OBSERVE_CHANNEL=staging`. Installer trust keys cannot be supplied through
 environment variables. See the [staging pilot runbook](pq-staging-pilot.md)
-for provisioning and dual-signature manifest verification.
+for provisioning and dual-signature manifest verification, and the
+[stable release signing runbook](release-signing.md) for production releases.
 
 ## What `observe upgrade` does (internal/upgrade/upgrade.go)
 

@@ -120,6 +120,8 @@ func main() {
 		case "upgrade":
 			runUpgrade(cfg, logger, os.Args[2:])
 			return
+		case "verify-release":
+			os.Exit(runVerifyRelease(os.Args[2:]))
 		case "reindex":
 			runReindex(cfg, logger, os.Args[2:])
 			return
@@ -2109,13 +2111,18 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 	}
 
 	logger.Info("upgrade: downloading and authenticating release", "version", requestedVersion)
-	release, err := upgrade.NewReleaseClient().Prepare(context.Background(), requestedVersion, currentVersion)
+	client, err := upgrade.NewReleaseClient()
+	if err != nil {
+		logger.Error("upgrade: embedded release root is invalid", "err", err)
+		os.Exit(1)
+	}
+	release, err := client.Prepare(context.Background(), requestedVersion, currentVersion)
 	if err != nil {
 		logger.Error("upgrade: release preparation failed", "err", err)
 		os.Exit(1)
 	}
 	defer release.Close()
-	logger.Info("upgrade: release authenticated", "version", release.Version.String())
+	logger.Info("upgrade: release authenticated", "version", release.Version.String(), "signatures", client.LastMode)
 
 	err = upgrade.Apply(context.Background(), upgrade.ApplyOptions{
 		CurrentPath: currentBinary, CandidatePath: release.BinaryPath,

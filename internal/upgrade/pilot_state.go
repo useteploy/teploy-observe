@@ -596,7 +596,7 @@ func (p *Pilot) run(ctx context.Context, requested, installer string, manager Se
 		return err
 	}
 	defer candidate.Close()
-	if err := r.manifest.checkFreshness(time.Now()); err != nil {
+	if err := r.manifest.checkFreshness(time.Now(), PilotChannel); err != nil {
 		return err
 	}
 	next.InstalledSHA256, err = pilotBinaryDigest(candidate.BinaryPath)

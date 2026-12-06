@@ -3,6 +3,7 @@ package upgrade
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -47,7 +48,7 @@ func (r *PilotRoot) SignEd25519(raw []byte, key ed25519.PrivateKey, now time.Tim
 		return nil, err
 	}
 	if len(key) != ed25519.PrivateKeySize || !r.ed.Equal(key.Public()) {
-		return nil, errors.New("publisher key is not the active staging Ed25519 key")
+		return nil, errors.New("publisher key is not the root's active Ed25519 key")
 	}
 	return ed25519.Sign(key, raw), nil
 }
@@ -110,11 +111,63 @@ func (r *PilotRoot) CoSign(raw, edSignature, approvalData, gateData, seed []byte
 	}
 	pk, key := mldsa65.NewKeyFromSeed((*[mldsa65.SeedSize]byte)(seed))
 	if !r.pq.Equal(pk) {
-		return nil, errors.New("co-signer key is not the active staging ML-DSA-65 key")
+		return nil, errors.New("co-signer key is not the root's active ML-DSA-65 key")
 	}
 	signature := make([]byte, mldsa65.SignatureSize)
 	if err := mldsa65.SignTo(key, raw, []byte(ManifestContext), true, signature); err != nil {
 		return nil, err
 	}
 	return signature, nil
+}
+
+// BuildManifest assembles the canonical manifest for version from the release
+// files in dir: install.sh, checksums.txt and every observe_VERSION_OS_ARCH
+// archive present for the supported platforms. Stable manifests are valid for
+// three years, staging manifests for six days.
+func (r *PilotRoot) BuildManifest(version, dir string, now time.Time) ([]byte, error) {
+	if _, err := parsePilotVersion(version); err != nil {
+		return nil, err
+	}
+	issued := now.UTC().Truncate(time.Second)
+	validity := 6 * 24 * time.Hour
+	if r.bundle.Channel == StableChannel {
+		validity = 3 * 365 * 24 * time.Hour
+	}
+	m := Manifest{
+		Schema: ManifestSchema, Product: PilotProduct, Channel: r.bundle.Channel, Version: version,
+		Sequence: uint64(issued.Unix()), IssuedAt: issued.Format(time.RFC3339),
+		ExpiresAt: issued.Add(validity).Format(time.RFC3339), PolicyVersion: PilotPolicy, Signers: r.signers,
+	}
+	add := func(name, goos, goarch string, limit int64, required bool) error {
+		data, err := readPilotFile(filepath.Join(dir, name), limit)
+		if errors.Is(err, os.ErrNotExist) && !required {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		m.Targets = append(m.Targets, Target{Filename: name, OS: goos, Arch: goarch, Size: int64(len(data)), SHA256: Digest(data)})
+		return nil
+	}
+	if err := add("install.sh", "", "", maxMetadataSize, true); err != nil {
+		return nil, err
+	}
+	if err := add("checksums.txt", "", "", maxMetadataSize, true); err != nil {
+		return nil, err
+	}
+	for _, goos := range []string{"darwin", "linux"} {
+		for _, goarch := range []string{"amd64", "arm64"} {
+			if err := add(observeArchiveFilename(version, goos, goarch), goos, goarch, maxArchiveSize, false); err != nil {
+				return nil, err
+			}
+		}
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := r.parseManifest(raw, now); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
