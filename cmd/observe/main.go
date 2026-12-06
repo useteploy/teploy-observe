@@ -120,6 +120,8 @@ func main() {
 		case "upgrade":
 			runUpgrade(cfg, logger, os.Args[2:])
 			return
+		case "verify-release":
+			os.Exit(runVerifyRelease(os.Args[2:]))
 		case "reindex":
 			runReindex(cfg, logger, os.Args[2:])
 			return
@@ -2018,6 +2020,7 @@ func runRestore(cfg config.Config, logger *slog.Logger) {
 
 func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 	requestedVersion := "latest"
+	rollback := false
 	service := "observe.service"
 	healthURL := upgrade.HealthURL(cfg.Addr)
 	for i := 0; i < len(args); i++ {
@@ -2043,8 +2046,17 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 			}
 			healthURL = strings.TrimRight(args[i+1], "/")
 			i++
+		case "--rollback":
+			if !stagingRelease {
+				logger.Error("upgrade: rollback is available for staging builds")
+				os.Exit(2)
+			}
+			rollback = true
 		case "-h", "--help":
 			fmt.Println("usage: observe upgrade [--version VERSION] [--service UNIT] [--health-url URL]")
+			if stagingRelease {
+				fmt.Println("       observe upgrade --rollback [--service UNIT] [--health-url URL]")
+			}
 			return
 		default:
 			logger.Error("upgrade: unknown argument", "arg", args[i])
@@ -2080,6 +2092,18 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 		logger.Error("upgrade: root is required to replace the system binary; rerun with sudo")
 		os.Exit(1)
 	}
+	if stagingRelease {
+		pilot, err := upgrade.OpenPilot()
+		if err == nil {
+			err = pilot.Upgrade(context.Background(), currentBinary, requestedVersion, upgrade.SystemdManager{Unit: service}, healthURL, rollback)
+		}
+		if err != nil {
+			logger.Error("staging upgrade failed", "err", err)
+			os.Exit(1)
+		}
+		logger.Info("staging upgrade complete")
+		return
+	}
 	currentVersion, err := upgrade.ParseVersion(version)
 	if err != nil {
 		logger.Error("upgrade: current binary is not a release build", "version", version)
@@ -2087,13 +2111,18 @@ func runUpgrade(cfg config.Config, logger *slog.Logger, args []string) {
 	}
 
 	logger.Info("upgrade: downloading and authenticating release", "version", requestedVersion)
-	release, err := upgrade.NewReleaseClient().Prepare(context.Background(), requestedVersion, currentVersion)
+	client, err := upgrade.NewReleaseClient()
+	if err != nil {
+		logger.Error("upgrade: embedded release root is invalid", "err", err)
+		os.Exit(1)
+	}
+	release, err := client.Prepare(context.Background(), requestedVersion, currentVersion)
 	if err != nil {
 		logger.Error("upgrade: release preparation failed", "err", err)
 		os.Exit(1)
 	}
 	defer release.Close()
-	logger.Info("upgrade: release authenticated", "version", release.Version.String())
+	logger.Info("upgrade: release authenticated", "version", release.Version.String(), "signatures", client.LastMode)
 
 	err = upgrade.Apply(context.Background(), upgrade.ApplyOptions{
 		CurrentPath: currentBinary, CandidatePath: release.BinaryPath,

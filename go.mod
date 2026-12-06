@@ -6,6 +6,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.41.6
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.15
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.99.1
+	github.com/cloudflare/circl v1.6.5
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/neutron-build/neutron/go v0.0.0
 	golang.org/x/crypto v0.57.0

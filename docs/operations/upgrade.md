@@ -38,6 +38,27 @@ development build cannot be compared). It takes an upgrade lock, refuses to
 downgrade (`refusing downgrade X -> Y`) or reinstall the same version, and
 requires the service to be active.
 
+## Manual verification of legacy ML-DSA checksum signatures
+
+If a legacy release publishes `checksums.txt.mldsa65.sig`, verify it
+manually with OpenSSL 3.5 or newer. Obtain the public key independently
+through a trusted channel and use the exact published `checksums.txt` bytes.
+
+```sh
+openssl pkeyutl -verify -pubin -inkey /trusted/observe-release-public.pem \
+  -pkeyopt context-string:teploy-observe-release-v1 \
+  -in checksums.txt -sigfile checksums.txt.mldsa65.sig
+```
+
+Require a successful exit before comparing the archive's SHA-256 with the
+authenticated checksum. The default legacy installer verifies the Ed25519
+checksum signature. For staging installs, use the provisioned `observe-verify`
+Go verifier with its pinned root and run the installer with
+`OBSERVE_CHANNEL=staging`. Installer trust keys cannot be supplied through
+environment variables. See the [staging pilot runbook](pq-staging-pilot.md)
+for provisioning and dual-signature manifest verification, and the
+[stable release signing runbook](release-signing.md) for production releases.
+
 ## What `observe upgrade` does (internal/upgrade/upgrade.go)
 
 1. Downloads `checksums.txt` and `checksums.txt.sig` for the target release,

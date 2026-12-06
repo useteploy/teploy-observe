@@ -6,6 +6,15 @@ All notable changes to Observe are recorded here.
 
 ### Security
 
+- **Dual-signature (Ed25519 + ML-DSA-65) stable releases**: releases ship a
+  `manifest.json` signed by the online Ed25519 key and the offline ML-DSA-65
+  master (embedded root `internal/upgrade/stable-root.json`). `observe upgrade`
+  requires both signatures whenever a manifest is present and still accepts
+  legacy Ed25519-only releases for this release only (staged rollout). Adds
+  `observe verify-release`, `observe-release manifest`, the stable release gate
+  `scripts/gate-stable-release.sh` and custodian script
+  `scripts/cosign-stable-release.sh`; see `docs/operations/release-signing.md`.
+  Merges the ML-DSA-65 staging pilot.
 - **Backups are always encrypted.** `observe backup` uses
   `OBSERVE_BACKUP_ENCRYPTION_KEY`, else a key derived from `OBSERVE_SECRET_KEY`
   (HKDF-SHA256, info `observe-backup-v1`), and refuses to write anything when

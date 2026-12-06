@@ -131,17 +131,24 @@ func comparePrerelease(a, b string) int {
 		if ap[i] == bp[i] {
 			continue
 		}
-		an, ae := strconv.ParseUint(ap[i], 10, 64)
-		bn, be := strconv.ParseUint(bp[i], 10, 64)
+		an := ap[i] != "" && strings.Trim(ap[i], "0123456789") == ""
+		bn := bp[i] != "" && strings.Trim(bp[i], "0123456789") == ""
 		switch {
-		case ae == nil && be == nil:
-			if an < bn {
+		case an && bn:
+			aNumber := strings.TrimLeft(ap[i], "0")
+			bNumber := strings.TrimLeft(bp[i], "0")
+			if len(aNumber) < len(bNumber) {
 				return -1
 			}
-			return 1
-		case ae == nil:
+			if len(aNumber) > len(bNumber) {
+				return 1
+			}
+			if order := strings.Compare(aNumber, bNumber); order != 0 {
+				return order
+			}
+		case an:
 			return -1
-		case be == nil:
+		case bn:
 			return 1
 		case ap[i] < bp[i]:
 			return -1
@@ -162,17 +169,33 @@ type ReleaseClient struct {
 	HTTPClient      *http.Client
 	APIURL          string
 	DownloadBaseURL string
-	PublicKey       ed25519.PublicKey
+	// Root is the stable-channel root. Its active Ed25519 key also verifies
+	// the legacy checksums.txt.sig.
+	Root *PilotRoot
+	// Now is the verification clock; nil means time.Now.
+	Now func() time.Time
+	// LastMode records how the most recent Prepare authenticated the release.
+	LastMode string
 }
 
-func NewReleaseClient() *ReleaseClient {
-	key, _ := base64.StdEncoding.DecodeString(releasePublicKey)
+func NewReleaseClient() (*ReleaseClient, error) {
+	root, err := StableRoot()
+	if err != nil {
+		return nil, err
+	}
 	return &ReleaseClient{
 		HTTPClient:      &http.Client{Timeout: 30 * time.Second},
 		APIURL:          "https://api.github.com/repos/" + releaseRepository,
 		DownloadBaseURL: "https://github.com/" + releaseRepository + "/releases/download",
-		PublicKey:       ed25519.PublicKey(key),
-	}
+		Root:            root,
+	}, nil
+}
+
+// legacyReleasePublicKey is the Ed25519 key that signs checksums.txt. The
+// stable root's active Ed25519 key must equal it (checked by tests).
+func legacyReleasePublicKey() ed25519.PublicKey {
+	key, _ := base64.StdEncoding.DecodeString(releasePublicKey)
+	return ed25519.PublicKey(key)
 }
 
 // PreparedRelease is a verified release binary in a temporary directory.
@@ -205,21 +228,18 @@ func (c *ReleaseClient) Prepare(ctx context.Context, requested string, current V
 		return nil, err
 	}
 	base := strings.TrimRight(c.DownloadBaseURL, "/") + "/" + tag
-	checksums, err := c.getLimited(ctx, base+"/checksums.txt", maxMetadataSize)
-	if err != nil {
-		return nil, fmt.Errorf("download checksums: %w", err)
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
 	}
-	signature, err := c.getLimited(ctx, base+"/checksums.txt.sig", ed25519.SignatureSize+1)
-	if err != nil {
-		return nil, fmt.Errorf("download checksum signature: %w", err)
+	source := func(ctx context.Context, name string, limit int64) ([]byte, error) {
+		return c.getLimited(ctx, base+"/"+name, limit)
 	}
-	if err := VerifyChecksums(checksums, signature, c.PublicKey); err != nil {
-		return nil, err
-	}
-	wantHash, err := checksumFor(checksums, asset)
+	wantHash, mode, err := AuthenticateRelease(ctx, source, c.Root, target, asset, now())
 	if err != nil {
 		return nil, err
 	}
+	c.LastMode = mode
 
 	dir, err := os.MkdirTemp("", "observe-update-*")
 	if err != nil {
@@ -286,6 +306,9 @@ func (c *ReleaseClient) getLimited(ctx context.Context, url string, limit int64)
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return nil, fmt.Errorf("%s returned %s: %w", url, resp.Status, ErrNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("%s returned %s", url, resp.Status)
 	}
@@ -343,13 +366,17 @@ func archiveName(v Version) (string, error) {
 		return "", fmt.Errorf("unsupported operating system %s", osName)
 	}
 	arch := runtime.GOARCH
+	if arch != "amd64" && arch != "arm64" {
+		return "", fmt.Errorf("unsupported architecture %s", arch)
+	}
+	return observeArchiveFilename(v.String(), osName, arch), nil
+}
+
+func observeArchiveFilename(version, osName, arch string) string {
 	if arch == "amd64" {
 		arch = "x86_64"
 	}
-	if arch != "x86_64" && arch != "arm64" {
-		return "", fmt.Errorf("unsupported architecture %s", runtime.GOARCH)
-	}
-	return fmt.Sprintf("observe_%s_%s_%s.tar.gz", v, osName, arch), nil
+	return fmt.Sprintf("observe_%s_%s_%s.tar.gz", version, osName, arch)
 }
 
 func (c *ReleaseClient) downloadArchive(ctx context.Context, url, path string, want [sha256.Size]byte) error {
@@ -466,6 +493,8 @@ type ServiceManager interface {
 type SystemdManager struct {
 	Unit string
 }
+
+func (m SystemdManager) pilotUnit() string { return m.Unit }
 
 func (m SystemdManager) run(ctx context.Context, args ...string) error {
 	cmd := exec.CommandContext(ctx, "systemctl", append(args, m.Unit)...)

@@ -109,7 +109,14 @@ func TestReleasePublicKeyMatchesPackagingAndInstaller(t *testing.T) {
 	if !ok {
 		t.Fatal("packaged public key is not Ed25519")
 	}
-	clientKey := NewReleaseClient().PublicKey
+	clientKey := legacyReleasePublicKey()
+	root, err := StableRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(root.Ed25519Key(), clientKey) {
+		t.Fatal("stable root Ed25519 key differs from the legacy checksum key")
+	}
 	if !bytes.Equal(packagedKey, clientKey) {
 		t.Fatal("packaged and embedded release keys differ")
 	}
@@ -178,7 +185,7 @@ func TestReleaseClientPrepare(t *testing.T) {
 		HTTPClient:      server.Client(),
 		APIURL:          server.URL + "/api",
 		DownloadBaseURL: server.URL + "/download",
-		PublicKey:       publicKey,
+		Root:            stableRootFor(t, publicKey),
 	}
 	current, _ := ParseVersion("1.0.0")
 	release, err := client.Prepare(context.Background(), "latest", current)
@@ -188,6 +195,9 @@ func TestReleaseClientPrepare(t *testing.T) {
 	defer release.Close()
 	if Compare(release.Version, target) != 0 {
 		t.Fatalf("prepared version %s, want %s", release.Version, target)
+	}
+	if client.LastMode != ModeLegacy {
+		t.Fatalf("mode %q, want legacy", client.LastMode)
 	}
 }
 

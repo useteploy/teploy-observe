@@ -5,9 +5,11 @@
 set -eu
 
 OBSERVE_VERSION="${OBSERVE_VERSION:-latest}"
+OBSERVE_CHANNEL="${OBSERVE_CHANNEL:-legacy}"
 OBSERVE_PREFIX="${OBSERVE_PREFIX:-/usr/local/bin}"
 OBSERVE_NO_SERVICE="${OBSERVE_NO_SERVICE:-}"
 OBSERVE_HEALTH_URL="${OBSERVE_HEALTH_URL:-http://127.0.0.1:3000/healthz}"
+STAGING_DIRECTORY=/usr/local/libexec/observe-staging
 REPO="useteploy/teploy-observe"
 PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAHzMEb0L9K+7ea7HToYTCLAInCvIaumZ90j6pXGa5Esw=
@@ -202,6 +204,53 @@ restart_existing_service() {
   $SUDO systemctl start observe.service || die "rollback restart failed"
   die "installation failed; previous version restored"
 }
+
+check_staging_path() {
+  entry=$1
+  if [ ! -L "$entry" ]; then
+    case "$(uname -s)" in
+      Darwin) metadata=$(/usr/bin/stat -f '%u %Lp' "$entry") || return 1 ;;
+      Linux) metadata=$(/usr/bin/stat -c '%u %a' "$entry") || return 1 ;;
+      *) return 1 ;;
+    esac
+    case "$metadata" in
+      '0 '*[0145][0145]) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+[ -z "${OBSERVE_MLDSA_PUBLIC_KEY+x}" ] || die "Environment signing keys are unsupported. Provision the staging verifier and pinned root."
+
+case "$OBSERVE_CHANNEL" in
+  staging)
+    VERIFIER=$STAGING_DIRECTORY/observe-verify
+    PROVISION='Provision the trusted observe-verify binary, staging root, and floor out of band in /usr/local/libexec/observe-staging. See the staging pilot runbook.'
+    [ -f "$VERIFIER" ] && [ -x "$VERIFIER" ] || die "$PROVISION"
+    entry=$VERIFIER
+    while :; do
+      check_staging_path "$entry" || die "$PROVISION"
+      [ "$entry" != / ] || break
+      entry=$(dirname "$entry")
+    done
+    [ "$("$VERIFIER" protocol)" = teploy-observe-manifest/v1 ] || die "$PROVISION"
+    case "$0" in
+      /*) INSTALLER=$0 ;;
+      *) INSTALLER="$(pwd -P)/$0" ;;
+    esac
+    [ -f "$INSTALLER" ] || die "Save the staging installer to a file before running it."
+    need_sudo
+    $SUDO "$VERIFIER" preflight || die "$PROVISION"
+    exec $SUDO "$VERIFIER" install --version "$OBSERVE_VERSION" --installer "$INSTALLER"
+    ;;
+  legacy)
+    if [ -e "$STAGING_DIRECTORY" ] || [ -L "$STAGING_DIRECTORY" ]; then
+      die "This host has a provisioned staging updater. Use the staging installer or observe upgrade."
+    fi
+    ;;
+  *) die "unsupported OBSERVE_CHANNEL: $OBSERVE_CHANNEL" ;;
+esac
+
 
 require curl
 require tar
