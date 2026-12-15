@@ -82,7 +82,7 @@ func TestOutageIsNotCachedOrCounted(t *testing.T) {
 func TestPerIPFailureLimiterBlocksBeforeStore(t *testing.T) {
 	in := &fakeInner{good: map[string]auth.ValidatedKey{"good": {SiteID: "s"}}}
 	now := time.Unix(5000, 0)
-	g := New(in, Config{FailuresPerMinute: 60, Now: func() time.Time { return now }})
+	g := New(in, Config{FailuresPerMinute: 60, GlobalFailuresPerSecond: -1, Now: func() time.Time { return now }})
 	for i := 0; i < 60; i++ {
 		_, _ = g.Validate(context.Background(), fmt.Sprintf("random-%d", i), "9.9.9.9")
 	}
@@ -121,5 +121,53 @@ func TestCachesAreBounded(t *testing.T) {
 	defer g.mu.Unlock()
 	if len(g.neg) > 100 || len(g.ips) > 50 {
 		t.Fatalf("unbounded: neg=%d ips=%d", len(g.neg), len(g.ips))
+	}
+}
+
+// Security audit 2026-12 (O-2): a random-key flood spread over many source
+// addresses gets past the per-IP limiter, so the instance-wide failure budget
+// caps store lookups for unknown keys - while a key that validated recently
+// keeps working (and is still checked against the store every time).
+func TestGlobalFailureBudgetShedsUnknownKeysOnly(t *testing.T) {
+	in := &fakeInner{good: map[string]auth.ValidatedKey{"good": {SiteID: "s"}}}
+	now := time.Unix(7000, 0)
+	g := New(in, Config{FailuresPerMinute: 1000, GlobalFailuresPerSecond: 10, Now: func() time.Time { return now }})
+	if _, err := g.Validate(context.Background(), "good", "1.0.0.1"); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	for i := 0; i < 1000; i++ {
+		_, _ = g.Validate(context.Background(), fmt.Sprintf("junk-%d", i), fmt.Sprintf("10.1.%d.%d", i/250, i%250))
+	}
+	// 1 good lookup + 10 failures, then everything unknown is shed.
+	if got := in.calls.Load(); got != 11 {
+		t.Fatalf("store lookups during flood = %d, want 11", got)
+	}
+	if _, err := g.Validate(context.Background(), "never-seen", "10.9.9.9"); !errors.Is(err, ErrTooManyAttempts) {
+		t.Fatalf("unknown key during flood: %v, want ErrTooManyAttempts", err)
+	}
+	if !errors.Is(ErrTooManyAttempts, auth.ErrTooManyAttempts) {
+		t.Fatal("authguard and auth must share the sentinel so HTTP ingest maps it to 429")
+	}
+	before := in.calls.Load()
+	if v, err := g.Validate(context.Background(), "good", "10.8.8.8"); err != nil || v.SiteID != "s" {
+		t.Fatalf("known-good key shed during flood: %v %v", v, err)
+	}
+	if in.calls.Load() != before+1 {
+		t.Fatal("known-good key must still be validated against the store")
+	}
+	// Revocation during the flood is still immediate.
+	delete(in.good, "good")
+	if _, err := g.Validate(context.Background(), "good", "10.8.8.8"); err == nil {
+		t.Fatal("revoked key accepted")
+	}
+	// Next window: unknown keys are looked up again.
+	now = now.Add(time.Second)
+	before = in.calls.Load()
+	_, _ = g.Validate(context.Background(), "fresh", "10.7.7.7")
+	if in.calls.Load() != before+1 {
+		t.Fatal("budget did not reset with the window")
+	}
+	if g.Stats().GlobalShed == 0 {
+		t.Fatalf("stats: %+v", g.Stats())
 	}
 }

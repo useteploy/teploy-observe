@@ -33,16 +33,19 @@ func ingestPreflight(w http.ResponseWriter, _ *http.Request) {
 // every response the chain can produce - 401/403/503 from key auth, 429 from
 // the limiter, 413 from the body cap, the handler's own 4xx/5xx - already
 // carries Access-Control-Allow-Origin; a browser cannot read a status whose
-// response lacks it. Auth runs before the limiter so the limiter can key on
-// site_id; the body cap rejects oversized payloads before they are decoded;
+// response lacks it. preAuth (a per-IP and global token bucket, pure memory)
+// runs BEFORE the key lookup, so an unauthenticated flood of junk keys is
+// refused without touching Nucleus (security audit 2026-12, O-2); the
+// per-site limiter still runs after auth so it can key on site_id. The body cap rejects oversized payloads before they are decoded;
 // RetryAfterOnUnavailable (O01 ADR §5.2) stamps Retry-After on durable-mode
 // 503s. Deadline sits directly inside CORS so a Nucleus stall anywhere below
 // it (key lookup, handler write) answers a CORS-readable 503 before the
 // listener's WriteTimeout kills the connection.
-func ingestMiddleware(apiKeyMW neutron.Middleware, rl *ingest.RateLimiter, deadline time.Duration) []neutron.Middleware {
+func ingestMiddleware(preAuth, apiKeyMW neutron.Middleware, rl *ingest.RateLimiter, deadline time.Duration) []neutron.Middleware {
 	return []neutron.Middleware{
 		neutron.CORS(ingestCORSOptions),
 		ingest.Deadline(deadline, 5*time.Second),
+		preAuth,
 		apiKeyMW,
 		rl.Middleware,
 		boundedRequestBody(2 << 20),

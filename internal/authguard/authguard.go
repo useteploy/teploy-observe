@@ -17,6 +17,11 @@
 //     backend outage must not lock out good keys.
 //   - Failures are counted per client IP in one-minute windows; past the
 //     budget the IP is refused with ErrTooManyAttempts WITHOUT a lookup.
+//   - Failures are also counted instance-wide in one-second windows. Past
+//     that budget (a random-key flood spread over many addresses) only keys
+//     that validated recently are still looked up; any other key is refused
+//     with ErrTooManyAttempts WITHOUT a lookup. Known-good keys are still
+//     re-validated against the store, so revocation stays immediate.
 package authguard
 
 import (
@@ -31,7 +36,9 @@ import (
 
 // ErrTooManyAttempts is returned (without consulting the store) when a client
 // IP has exhausted its failed-attempt budget for the current window.
-var ErrTooManyAttempts = errors.New("authguard: too many failed authentication attempts")
+// It is the same value as auth.ErrTooManyAttempts so the HTTP ingest
+// middleware (package auth, which cannot import this one) can map it to 429.
+var ErrTooManyAttempts = auth.ErrTooManyAttempts
 
 // Defaults.
 const (
@@ -39,7 +46,15 @@ const (
 	DefaultNegativeMax       = 10000
 	DefaultFailuresPerMinute = 60
 	DefaultTrackedIPs        = 10000
-	window                   = time.Minute
+	// DefaultGlobalFailuresPerSecond bounds store lookups for unknown keys
+	// across all callers once a flood is under way.
+	DefaultGlobalFailuresPerSecond = 50
+	// DefaultKnownGoodTTL is how long a key that validated stays exempt from
+	// the global failure budget (it is still looked up every time).
+	DefaultKnownGoodTTL = 15 * time.Minute
+	DefaultKnownGoodMax = 10000
+	window              = time.Minute
+	globalWindow        = time.Second
 )
 
 // Validator is the key check being wrapped (*auth.AuthService).
@@ -53,7 +68,11 @@ type Config struct {
 	NegativeMax       int
 	FailuresPerMinute int // < 0 disables the IP limiter
 	TrackedIPs        int
-	Now               func() time.Time
+	// GlobalFailuresPerSecond < 0 disables the instance-wide budget.
+	GlobalFailuresPerSecond int
+	KnownGoodTTL            time.Duration
+	KnownGoodMax            int
+	Now                     func() time.Time
 }
 
 type negEntry struct {
@@ -70,6 +89,7 @@ type ipEntry struct {
 type Stats struct {
 	NegativeHits int64 `json:"negative_cache_hits"`
 	IPBlocked    int64 `json:"ip_blocked"`
+	GlobalShed   int64 `json:"global_shed"`
 	StoreLookups int64 `json:"store_lookups"`
 }
 
@@ -78,9 +98,13 @@ type Guard struct {
 	inner Validator
 	cfg   Config
 
-	mu  sync.Mutex
-	neg map[[32]byte]negEntry
-	ips map[string]*ipEntry
+	mu   sync.Mutex
+	neg  map[[32]byte]negEntry
+	ips  map[string]*ipEntry
+	good map[[32]byte]time.Time
+
+	globalStart time.Time
+	globalFails int
 
 	stats Stats
 }
@@ -99,10 +123,19 @@ func New(inner Validator, cfg Config) *Guard {
 	if cfg.TrackedIPs <= 0 {
 		cfg.TrackedIPs = DefaultTrackedIPs
 	}
+	if cfg.GlobalFailuresPerSecond == 0 {
+		cfg.GlobalFailuresPerSecond = DefaultGlobalFailuresPerSecond
+	}
+	if cfg.KnownGoodTTL <= 0 {
+		cfg.KnownGoodTTL = DefaultKnownGoodTTL
+	}
+	if cfg.KnownGoodMax <= 0 {
+		cfg.KnownGoodMax = DefaultKnownGoodMax
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Guard{inner: inner, cfg: cfg, neg: map[[32]byte]negEntry{}, ips: map[string]*ipEntry{}}
+	return &Guard{inner: inner, cfg: cfg, neg: map[[32]byte]negEntry{}, ips: map[string]*ipEntry{}, good: map[[32]byte]time.Time{}}
 }
 
 // Stats returns a snapshot of the counters.
@@ -141,11 +174,19 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 		}
 		delete(g.neg, kh)
 	}
+	if g.globalSheddingLocked(now) && !g.knownGoodLocked(kh, now) {
+		g.stats.GlobalShed++
+		g.mu.Unlock()
+		return auth.ValidatedKey{}, ErrTooManyAttempts
+	}
 	g.stats.StoreLookups++
 	g.mu.Unlock()
 
 	v, err := g.inner.ValidateAPIKey(ctx, key)
 	if err == nil {
+		g.mu.Lock()
+		g.rememberGoodLocked(kh, now)
+		g.mu.Unlock()
 		return v, nil
 	}
 	if errors.Is(err, auth.ErrAuthUnavailable) || ctx.Err() != nil {
@@ -156,7 +197,9 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 		g.evictNegLocked(now)
 	}
 	g.neg[kh] = negEntry{err: err, expires: now.Add(g.cfg.NegativeTTL)}
+	delete(g.good, kh)
 	g.recordFailLocked(clientIP, now)
+	g.recordGlobalFailLocked(now)
 	g.mu.Unlock()
 	return auth.ValidatedKey{}, err
 }
@@ -212,4 +255,52 @@ func (g *Guard) recordFailLocked(ip string, now time.Time) {
 		g.ips[ip] = e
 	}
 	e.fails++
+}
+
+// globalSheddingLocked reports whether the instance-wide failure budget for
+// the current window is spent.
+func (g *Guard) globalSheddingLocked(now time.Time) bool {
+	if g.cfg.GlobalFailuresPerSecond < 0 || now.Sub(g.globalStart) >= globalWindow {
+		return false
+	}
+	return g.globalFails >= g.cfg.GlobalFailuresPerSecond
+}
+
+func (g *Guard) recordGlobalFailLocked(now time.Time) {
+	if g.cfg.GlobalFailuresPerSecond < 0 {
+		return
+	}
+	if now.Sub(g.globalStart) >= globalWindow {
+		g.globalStart = now
+		g.globalFails = 0
+	}
+	g.globalFails++
+}
+
+func (g *Guard) knownGoodLocked(kh [32]byte, now time.Time) bool {
+	exp, ok := g.good[kh]
+	if !ok {
+		return false
+	}
+	if !now.Before(exp) {
+		delete(g.good, kh)
+		return false
+	}
+	return true
+}
+
+func (g *Guard) rememberGoodLocked(kh [32]byte, now time.Time) {
+	if _, ok := g.good[kh]; !ok && len(g.good) >= g.cfg.KnownGoodMax {
+		for k, exp := range g.good {
+			if !now.Before(exp) {
+				delete(g.good, k)
+			}
+		}
+		if len(g.good) >= g.cfg.KnownGoodMax {
+			// Full of live keys: start over rather than grow. The cost is
+			// only that those keys wait for a quiet window under a flood.
+			g.good = map[[32]byte]time.Time{}
+		}
+	}
+	g.good[kh] = now.Add(g.cfg.KnownGoodTTL)
 }

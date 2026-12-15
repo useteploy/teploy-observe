@@ -432,6 +432,7 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `OBSERVE_DEMO_MODE` | (unset) | Set to `true` to lock the deployment to a read-only public demo (write ops on `/api/v1/*` return 403). |
 | `OBSERVE_SEED_DEMO` | (unset) | Set to `true` for first-boot demo seeding (off by default; also on when demo mode is set). |
 | `OBSERVE_RATE_LIMIT` | `1000` | Default per-site events/sec. Per-site overrides via API. |
+| `OBSERVE_INGEST_GLOBAL_RATE_LIMIT` | `5000` | Instance-wide keyed-ingest requests/sec (burst 2x) admitted to API-key validation. Checked before any database work, together with a per-IP bucket of `OBSERVE_RATE_LIMIT`. Failed key lookups are additionally cached (30 s) and budgeted per IP (60/min) and instance-wide (50/s, after which only recently valid keys are looked up). `0` disables the global bucket. |
 | `OBSERVE_TRUSTED_PROXIES` | (unset) | Comma-separated CIDRs/IPs whose `X-Forwarded-For` / `X-Real-Ip` are trusted for client-IP extraction. Empty trusts none (peer address) so clients can't spoof their IP to evade per-IP rate limiting. |
 | `OBSERVE_BUFFER_SIZE` | `100000` | Max buffered events in memory. |
 | `OBSERVE_FLUSH_SIZE` | `500` | Flush threshold (events). |

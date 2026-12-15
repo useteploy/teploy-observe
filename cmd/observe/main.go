@@ -27,6 +27,7 @@ import (
 	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"github.com/useteploy/teploy-observe/internal/audit"
 	"github.com/useteploy/teploy-observe/internal/auth"
+	"github.com/useteploy/teploy-observe/internal/authguard"
 	"github.com/useteploy/teploy-observe/internal/backup"
 	"github.com/useteploy/teploy-observe/internal/cohorts"
 	"github.com/useteploy/teploy-observe/internal/config"
@@ -837,7 +838,12 @@ func main() {
 		rateLimit = 1000
 	}
 	rateLimiter := ingest.NewRateLimiter(rateLimit, time.Second, rateLimit*2)
-	configureOTLPGRPC(logger, authSvc, rateLimiter, traceIngest, metricsSvc, logSvc)
+	// Security audit 2026-12 (O-2): one key guard (negative cache, per-IP and
+	// instance-wide failed-lookup budgets) shared by every keyed ingest path,
+	// and a pre-auth per-IP + global request budget in front of the lookup.
+	keyGuard := authguard.New(authSvc, authguard.Config{})
+	preAuth := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit).Middleware
+	configureOTLPGRPC(logger, keyGuard, rateLimiter, traceIngest, metricsSvc, logSvc)
 	// Hydrate per-site caps from the sites table so the first ingest after
 	// a restart honors admin overrides.
 	if caps, err := siteSvc.ListRatelimits(ctx); err == nil {
@@ -850,13 +856,13 @@ func main() {
 		logger.Warn("could not load per-site ratelimits", "err", err)
 	}
 	r.HandleFunc("OPTIONS /api/v1/{path...}", ingestPreflight)
-	apiKeyMW := auth.APIKeyAuthMiddleware(authSvc)
+	apiKeyMW := auth.APIKeyAuthMiddleware(keyGuard)
 	// Every public ingest route is bounded by ingestDeadline (see
 	// ingest.Deadline): a Nucleus stall answers 503 + Retry-After well inside
 	// the ingest listener's WriteTimeout instead of a killed connection.
 	ingestDeadline := ingest.Deadline(cfg.IngestDeadline, 5*time.Second)
-	registerSentryRoutes(r, authSvc, errorBuf, rateLimiter, logger, ingestDeadline)
-	ingestGroup := r.Group("/api/v1", ingestMiddleware(apiKeyMW, rateLimiter, cfg.IngestDeadline)...)
+	registerSentryRoutes(r, keyGuard, errorBuf, rateLimiter, logger, ingestDeadline)
+	ingestGroup := r.Group("/api/v1", ingestMiddleware(preAuth, apiKeyMW, rateLimiter, cfg.IngestDeadline)...)
 	neutron.Post(ingestGroup, "/events", ingest.Handler(buf, cfg.SessionSalt, siteSvc),
 		neutron.WithTags("ingest"),
 		neutron.WithSummary("Ingest analytics event"),
@@ -1219,7 +1225,7 @@ func main() {
 	// ingest endpoint; the implementation just never actually required one.
 	// apiKeyMW resolves site_id from the validated key (never from the
 	// request body) exactly like the analytics/OTLP ingest routes do.
-	r.Handle("POST /api/v1/infra/report", ingestDeadline(apiKeyMW(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.Handle("POST /api/v1/infra/report", ingestDeadline(preAuth(apiKeyMW(rateLimiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Audit F22: this route is registered on the root router, so it does
 		// not inherit the ingest group's 2 MiB BodyLimit — bound it here,
@@ -1246,7 +1252,7 @@ func main() {
 			return
 		}
 		fmt.Fprintf(w, `{"ok":true}`)
-	}))))
+	}))))))
 	infraGroup := r.Group("/api/v1/infra", jwtMW)
 	neutron.Get(infraGroup, "/hosts", infraHostsHandler(infraSvc),
 		neutron.WithTags("infra"), neutron.WithSummary("List monitored hosts"))
@@ -1273,7 +1279,7 @@ func main() {
 	// standard OTLP exporters require the exact /v1/<signal> path — and so
 	// previously inherited none of the group's middleware.
 	otlpChain := func(h http.Handler) http.Handler {
-		return ingestDeadline(apiKeyMW(rateLimiter.Middleware(boundedRequestBody(otlpMaxBodyBytes)(h))))
+		return ingestDeadline(preAuth(apiKeyMW(rateLimiter.Middleware(boundedRequestBody(otlpMaxBodyBytes)(h)))))
 	}
 	otlpHandler := tracing.NewOTLPHandler(traceIngest)
 	r.Handle("POST /v1/traces", otlpChain(otlpHandler))
@@ -1397,8 +1403,8 @@ func main() {
 	// Public flag SDK endpoint: generous per-site/IP cap (60/min) for the
 	// browser evaluation path.
 	flagEvalLimiter := ingest.NewRateLimiter(60, time.Minute, 120)
-	r.HandleFunc("POST /api/v1/flags/evaluate", flagEvaluateHandler(flagSvc, flagEvalLimiter, authSvc.ValidateAPIKey))
-	r.Handle("GET /api/v1/flags/config", flagConfigRoute(apiKeyMW, rateLimiter.Middleware, flagSvc))
+	r.HandleFunc("POST /api/v1/flags/evaluate", flagEvaluateHandler(flagSvc, flagEvalLimiter, keyGuard.ValidateAPIKey))
+	r.Handle("GET /api/v1/flags/config", preAuth(flagConfigRoute(apiKeyMW, rateLimiter.Middleware, flagSvc)))
 
 	// --- Experiments (JWT auth; editor+ writes) ---
 	expGroup := r.Group("/api/v1/experiments", jwtMW)

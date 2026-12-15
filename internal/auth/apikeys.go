@@ -166,6 +166,11 @@ func (s *AuthService) CreateAPIKeyBy(ctx context.Context, siteID, label, created
 // credentials during a backend outage.
 var ErrAuthUnavailable = errors.New("authentication store unavailable")
 
+// ErrTooManyAttempts is returned by a pre-auth guard (internal/authguard)
+// that refused to look a key up at all because the caller, or the instance
+// as a whole, has exhausted its failed-attempt budget. Mapped to 429.
+var ErrTooManyAttempts = errors.New("authguard: too many failed authentication attempts")
+
 // ValidateAPIKey hashes the provided plaintext key and looks it up in the
 // api_keys table. Returns the key's site and capability set if the key is
 // valid, not revoked, and its site still exists.

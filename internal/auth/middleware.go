@@ -258,7 +258,13 @@ func JWTAuthMiddleware(authSvc *AuthService) neutron.Middleware {
 // requires a valid key by default: a fresh install accepts no telemetry
 // until an admin provisions one, and a validated key's site is the only
 // site its requests can write to.
-func APIKeyAuthMiddleware(authSvc *AuthService) neutron.Middleware {
+//
+// keys is normally an *authguard.Guard wrapping the AuthService (security
+// audit 2026-12, O-2): a validator that also implements
+// Validate(ctx, key, clientIP) receives the resolved client IP so failed
+// lookups are cached and limited per address before they reach the store.
+func APIKeyAuthMiddleware(keys KeyValidator) neutron.Middleware {
+	ipKeys, _ := keys.(ipKeyValidator)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			key := strings.TrimSpace(r.Header.Get("X-API-Key"))
@@ -267,8 +273,23 @@ func APIKeyAuthMiddleware(authSvc *AuthService) neutron.Middleware {
 				return
 			}
 
-			validated, err := authSvc.ValidateAPIKey(r.Context(), key)
+			var (
+				validated ValidatedKey
+				err       error
+			)
+			if ipKeys != nil {
+				validated, err = ipKeys.Validate(r.Context(), key, ingest.ClientIPFromContext(r.Context()))
+			} else {
+				validated, err = keys.ValidateAPIKey(r.Context(), key)
+			}
 			if err != nil {
+				if errors.Is(err, ErrTooManyAttempts) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many failed authentication attempts"})
+					return
+				}
 				// R12 (round 4): an unreachable auth store is 503, not 401 —
 				// callers that distinguish permanent credential failure from
 				// a retryable outage must not retire good keys because the
@@ -294,6 +315,16 @@ func APIKeyAuthMiddleware(authSvc *AuthService) neutron.Middleware {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// KeyValidator checks a telemetry API key (*AuthService, *authguard.Guard).
+type KeyValidator interface {
+	ValidateAPIKey(ctx context.Context, key string) (ValidatedKey, error)
+}
+
+// ipKeyValidator is a KeyValidator that also accounts failures per client IP.
+type ipKeyValidator interface {
+	Validate(ctx context.Context, key, clientIP string) (ValidatedKey, error)
 }
 
 // claimAsInt64 reads a numeric JWT claim under either numeric decoding

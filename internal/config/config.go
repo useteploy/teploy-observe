@@ -64,6 +64,12 @@ type Config struct {
 
 	// Rate limiting
 	RateLimit int
+	// IngestGlobalRateLimit is the instance-wide ceiling, in requests per
+	// second (burst 2x), on keyed ingest requests admitted to API-key
+	// validation (OBSERVE_INGEST_GLOBAL_RATE_LIMIT, default 5000; 0 or
+	// less disables it). It runs before any database work, alongside a
+	// per-IP bucket of OBSERVE_RATE_LIMIT (security audit 2026-12, O-2).
+	IngestGlobalRateLimit int
 	// TrustedProxies is a comma-separated list of CIDRs/IPs whose
 	// X-Forwarded-For / X-Real-Ip headers are trusted for client-IP
 	// extraction. Empty (default) means trust none — use the peer address —
@@ -131,6 +137,7 @@ func Load() Config {
 	set("OBSERVE_REPLAY_BATCHES_RETENTION_DAYS", 14, &c.ReplayBatchesRetentionDays)
 	set("OBSERVE_DERIVED_OUTBOX_RETENTION_DAYS", 7, &c.DerivedOutboxRetentionDays)
 	set("OBSERVE_RATE_LIMIT", 1000, &c.RateLimit)
+	set("OBSERVE_INGEST_GLOBAL_RATE_LIMIT", 5000, &c.IngestGlobalRateLimit)
 	flushMs := 2000
 	set("OBSERVE_FLUSH_INTERVAL_MS", 2000, &flushMs)
 	if err == nil && (flushMs < 1 || flushMs > 60000) {

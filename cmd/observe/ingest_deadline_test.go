@@ -45,7 +45,7 @@ func TestIngestDeadlineStalledStoreAnswers503WithCORS(t *testing.T) {
 
 	app := neutron.New(neutron.WithMiddleware(queryRefusalMetadata, securityHeadersMiddleware(true)))
 	r := app.Router()
-	g := r.Group("/api/v1", ingestMiddleware(fakeSiteKey, ingest.NewRateLimiter(1000, time.Second, 1000), deadline)...)
+	g := r.Group("/api/v1", ingestMiddleware(passThrough, fakeSiteKey, ingest.NewRateLimiter(1000, time.Second, 1000), deadline)...)
 	g.HandleFunc("POST /replays", func(w http.ResponseWriter, r *http.Request) {
 		err := store.Insert(r.Context())
 		if err == nil {
@@ -91,7 +91,7 @@ func TestIngestDeadlineStalledStoreAnswers503WithCORS(t *testing.T) {
 func TestIngestDeadlineFastPathUnchanged(t *testing.T) {
 	app := neutron.New()
 	r := app.Router()
-	g := r.Group("/api/v1", ingestMiddleware(fakeSiteKey, ingest.NewRateLimiter(1000, time.Second, 1000), time.Second)...)
+	g := r.Group("/api/v1", ingestMiddleware(passThrough, fakeSiteKey, ingest.NewRateLimiter(1000, time.Second, 1000), time.Second)...)
 	g.HandleFunc("POST /replays", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Test", "1")
 		w.WriteHeader(http.StatusAccepted)
