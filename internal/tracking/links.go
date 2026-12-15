@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/neutron-build/neutron/go/nucleus"
@@ -25,6 +26,39 @@ var transparentGIF = []byte{
 // LinkService handles tracked link operations backed by Nucleus.
 type LinkService struct {
 	DB *nucleus.Client
+	// AllowRecord, when set, is consulted before an unauthenticated
+	// redirect or pixel hit does any database work (security audit 2026-12,
+	// O-3). The pixel still answers with its GIF when refused; the redirect
+	// answers 429. nil allows everything (tests, embedded use).
+	AllowRecord func(r *http.Request) bool
+}
+
+// Stored header caps (security audit 2026-12, O-3): the pixel and redirect
+// are public, and a client controls these headers (up to the server's 1 MB
+// header limit), so each one is truncated before it is written.
+const (
+	maxReferrerBytes  = 2048
+	maxUserAgentBytes = 512
+	maxCountryBytes   = 8
+)
+
+// truncateUTF8 cuts s to at most n bytes without splitting a rune.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
+// clickFields extracts the stored click attributes from r, capped.
+func clickFields(r *http.Request) (referrer, country, browser string) {
+	return truncateUTF8(r.Referer(), maxReferrerBytes),
+		truncateUTF8(r.Header.Get("CF-IPCountry"), maxCountryBytes),
+		truncateUTF8(r.UserAgent(), maxUserAgentBytes)
+}
+
+func (s *LinkService) allowed(r *http.Request) bool {
+	return s.AllowRecord == nil || s.AllowRecord(r)
 }
 
 func NewLinkService(db *nucleus.Client) *LinkService {
@@ -65,16 +99,18 @@ func generateID(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// generateSlug returns a random 8-character alphanumeric slug.
+// generateSlug returns a random 16-hex-character (64-bit) slug. Slugs were
+// 32-bit before security audit 2026-12 (O-3), which made the public /l/ and
+// /t/ namespace enumerable; links minted then keep their 8-character slug.
 func generateSlug() (string, error) {
-	b := make([]byte, 4)
+	b := make([]byte, 8)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("tracking: generate slug: %w", err)
 	}
 	return hex.EncodeToString(b), nil
 }
 
-// CreateLink creates a new tracked link with a random 8-char slug.
+// CreateLink creates a new tracked link with a random 16-char slug.
 func (s *LinkService) CreateLink(ctx context.Context, tenantID, siteID, name, destination string) (TrackedLink, error) {
 	if !validDestination(destination) {
 		return TrackedLink{}, fmt.Errorf("tracking: destination must be an absolute http(s) URL")
@@ -167,6 +203,10 @@ func (s *LinkService) GetLinkBySlug(ctx context.Context, slug string) (TrackedLi
 // It inserts a click row and re-inserts the link with an incremented click_count
 // and higher version so the ReplacingMergeTree collapses the old row.
 func (s *LinkService) RecordClick(ctx context.Context, slug, referrer, country, browser, device string) error {
+	referrer = truncateUTF8(referrer, maxReferrerBytes)
+	country = truncateUTF8(country, maxCountryBytes)
+	browser = truncateUTF8(browser, maxUserAgentBytes)
+	device = truncateUTF8(device, maxUserAgentBytes)
 	link, err := s.GetLinkBySlug(ctx, slug)
 	if err != nil {
 		return fmt.Errorf("tracking: record click: %w", err)
@@ -216,6 +256,15 @@ func (s *LinkService) ClickHandler() http.HandlerFunc {
 			http.Error(w, "missing slug", http.StatusBadRequest)
 			return
 		}
+		if !validSlug(slug) {
+			http.Error(w, "link not found", http.StatusNotFound)
+			return
+		}
+		if !s.allowed(r) {
+			w.Header().Set("Retry-After", "60")
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
 
 		link, err := s.GetLinkBySlug(r.Context(), slug)
 		if err != nil {
@@ -231,12 +280,8 @@ func (s *LinkService) ClickHandler() http.HandlerFunc {
 			return
 		}
 
-		referrer := r.Referer()
-		country := r.Header.Get("CF-IPCountry")
-		browser := r.UserAgent()
-		device := ""
-
-		_ = s.RecordClick(r.Context(), slug, referrer, country, browser, device)
+		referrer, country, browser := clickFields(r)
+		_ = s.RecordClick(r.Context(), slug, referrer, country, browser, "")
 
 		http.Redirect(w, r, link.Destination, http.StatusFound)
 	}
@@ -253,13 +298,9 @@ func (s *LinkService) PixelHandler() http.HandlerFunc {
 			slug = r.URL.Query().Get("slug")
 		}
 
-		if validSlug(slug) {
-			referrer := r.Referer()
-			country := r.Header.Get("CF-IPCountry")
-			browser := r.UserAgent()
-			device := ""
-
-			_ = s.RecordClick(r.Context(), slug, referrer, country, browser, device)
+		if validSlug(slug) && s.allowed(r) {
+			referrer, country, browser := clickFields(r)
+			_ = s.RecordClick(r.Context(), slug, referrer, country, browser, "")
 		}
 
 		w.Header().Set("Content-Type", "image/gif")
@@ -271,9 +312,10 @@ func (s *LinkService) PixelHandler() http.HandlerFunc {
 	}
 }
 
-// Slugs issued by CreateLink are four random bytes encoded as eight hex digits.
+// Slugs issued by CreateLink are eight random bytes encoded as sixteen hex
+// digits; links created before that carry four bytes (eight digits).
 func validSlug(slug string) bool {
-	if len(slug) != 8 {
+	if len(slug) != 8 && len(slug) != 16 {
 		return false
 	}
 	_, err := hex.DecodeString(slug)

@@ -1629,7 +1629,18 @@ func main() {
 		neutron.WithTags("links"), neutron.WithSummary("List tracked links"))
 	neutron.Post(linkEditor, "", createLinkHandler(linkSvc),
 		neutron.WithTags("links"), neutron.WithSummary("Create tracked link"))
-	// Public redirect (no auth)
+	// Public redirect and pixel (no auth). Security audit 2026-12 (O-3):
+	// each hit is a slug lookup plus an INSERT, so both are budgeted per
+	// client IP (60/min) and instance-wide (50/s) before any database work.
+	linkIPLimiter := ingest.NewRateLimiter(60, time.Minute, 60)
+	linkGlobalLimiter := ingest.NewRateLimiter(50, time.Second, 100)
+	linkSvc.AllowRecord = func(req *http.Request) bool {
+		ip := ingest.ClientIPFromContext(req.Context())
+		if ip == "" {
+			ip, _, _ = net.SplitHostPort(req.RemoteAddr)
+		}
+		return linkIPLimiter.Allow("", ip) && linkGlobalLimiter.Allow("\x00links", "")
+	}
 	r.HandleFunc("GET /l/{slug}", linkSvc.ClickHandler())
 	// Tracking pixel (no auth)
 	r.HandleFunc("GET /t/pixel.gif", linkSvc.PixelHandler())

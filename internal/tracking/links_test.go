@@ -167,3 +167,60 @@ func TestPixelMissingOrMalformedIdentityStillServesGIF(t *testing.T) {
 		}
 	}
 }
+
+// Security audit 2026-12 (O-3): client-controlled headers are capped before
+// they are stored.
+func TestClickFieldsAreCapped(t *testing.T) {
+	req := httptest.NewRequest("GET", "/t/0123456789abcdef/pixel.gif", nil)
+	req.Header.Set("Referer", "https://example.com/"+strings.Repeat("r", 100_000))
+	req.Header.Set("User-Agent", strings.Repeat("u", 100_000))
+	req.Header.Set("CF-IPCountry", strings.Repeat("c", 1000))
+	ref, country, ua := clickFields(req)
+	if len(ref) != maxReferrerBytes || len(ua) != maxUserAgentBytes || len(country) != maxCountryBytes {
+		t.Fatalf("lengths: referrer %d, ua %d, country %d", len(ref), len(ua), len(country))
+	}
+	// A multi-byte rune straddling the cut is dropped, never split.
+	if got := truncateUTF8("abé", 3); got != "ab" {
+		t.Fatalf("truncateUTF8 split a rune: %q", got)
+	}
+}
+
+// Security audit 2026-12 (O-3): a refused hit does no database work. The
+// service has no DB here, so any lookup would panic; the pixel still serves
+// its GIF and the redirect answers 429.
+func TestRateLimitedHitsSkipStorage(t *testing.T) {
+	svc := NewLinkService(nil)
+	svc.AllowRecord = func(*http.Request) bool { return false }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /t/{slug}/pixel.gif", svc.PixelHandler())
+	mux.HandleFunc("GET /l/{slug}", svc.ClickHandler())
+	for _, slug := range []string{"deadbeef", "0123456789abcdef"} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/t/"+slug+"/pixel.gif", nil))
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), transparentGIF) {
+			t.Fatalf("pixel %s: %d", slug, w.Code)
+		}
+		w = httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/l/"+slug, nil))
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("redirect %s: %d, want 429", slug, w.Code)
+		}
+	}
+	// A malformed slug is refused before any lookup too.
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/l/not-a-slug", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("malformed slug: %d", w.Code)
+	}
+}
+
+// New slugs are 64-bit (16 hex digits); legacy 8-digit slugs stay valid.
+func TestSlugsAre64Bit(t *testing.T) {
+	s, err := generateSlug()
+	if err != nil || len(s) != 16 || !validSlug(s) {
+		t.Fatalf("slug %q err %v", s, err)
+	}
+	if !validSlug("deadbeef") || validSlug("0123456789") {
+		t.Fatal("slug validation")
+	}
+}
