@@ -131,7 +131,7 @@ func ingestOnly(h http.Handler) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		h.ServeHTTP(w, r)
+		h.ServeHTTP(w, markIngestListener(r))
 	})
 }
 

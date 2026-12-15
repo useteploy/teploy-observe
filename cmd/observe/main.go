@@ -1663,11 +1663,18 @@ func main() {
 		os.Exit(1)
 	}
 	// --- Health check ---
-	r.HandleFunc("GET /healthz", func(w http.ResponseWriter, req *http.Request) {
+	// Security audit 2026-12 (O-5): the detailed JSON below (versions, disk,
+	// WAL, queue and budget internals) is served only to internal callers -
+	// a loopback peer (container healthcheck, `observe upgrade`) or a signed-in
+	// dashboard session. Everyone else, and every request on the public
+	// ingest listener, gets {"status":"ok"} / {"status":"fail"} with the same
+	// status code. The database error itself is logged, never returned.
+	healthDetailed := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, err := db.SQL().Exec(req.Context(), "SELECT 1")
 		if err != nil {
-			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+			logger.Warn("healthz: database probe failed", "err", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "database unavailable")
 			return
 		}
 		failures := readinessFailures(walDegraded, errorWalDegraded, buf.WorkerErr(), errorBuf.WorkerErr(), queueError(eventsQ), queueError(errorsQ), errorBuf.Stats().FlushFailing)
@@ -1753,9 +1760,11 @@ func main() {
 			writeJSONError(w, http.StatusServiceUnavailable, "telemetry pipeline degraded: "+durability)
 			return
 		}
+		health["key_guard"] = keyGuard.Stats()
 		health["status"] = "ok"
 		_ = json.NewEncoder(w).Encode(health)
 	})
+	r.Handle("GET /healthz", healthzRoute(healthDetailed, jwtMW))
 	r.Handle("GET /assets/", http.FileServer(http.FS(uiSub)))
 
 	// The tab icon sits at the build root, not under /assets/, so it needs its

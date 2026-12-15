@@ -140,9 +140,14 @@ The manual equivalent, condensed from the script:
 
 Failure modes: a 401 on ingest means the key is missing/wrong (keys are
 site-scoped; browser keys are telemetry-only by design); `/healthz` 503
-with `nucleus: ...` means the engine connection failed — check
-`OBSERVE_NUCLEUS_URL` first. Durable-ingest posture and all counters are
-on `/healthz` (see the WAL notes under Platform below).
+with `database unavailable` means the engine connection failed (the error
+itself is in the log) — check `OBSERVE_NUCLEUS_URL` first. Durable-ingest
+posture and all counters are on `/healthz` (see the WAL notes under
+Platform below). The detailed body is served only to a loopback caller
+(`curl http://127.0.0.1:3000/healthz` inside the container) or with a
+dashboard bearer token; every other caller, and every request on the ingest
+listener, gets just `{"status":"ok"}` / `{"status":"fail"}` with the same
+status code.
 
 ## Migrating from Sentry or PostHog
 
