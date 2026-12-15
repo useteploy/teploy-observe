@@ -4,6 +4,21 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+## v0.2.5 — 2026-12-14
+
+### Security
+
+- `observe upgrade` and `observe verify-release` now require a dual-signed
+  release (Ed25519 + ML-DSA-65). A legacy Ed25519-only release without
+  `manifest.json` is refused. This is the planned N+1 step after v0.2.4.
+- `scripts/install.sh` now requires the signed release manifest, verifies its
+  Ed25519 signature and, on OpenSSL 3.5 or newer, its ML-DSA-65 signature
+  (warning when OpenSSL has no ML-DSA), and binds `checksums.txt` and the
+  archive to the manifest's signed digests.
+- Dependencies: Go toolchain 1.26.12 and golang.org/x/net v0.64.0
+  (GO-2026-7049/7051/7052, net/http), go-jose v4.1.6 (GO-2026-6810/6812/6813);
+  golang.org/x/crypto, sys, sync and text follow. govulncheck is clean.
+
 ## v0.2.4 — 2026-12-06
 
 ### Security
