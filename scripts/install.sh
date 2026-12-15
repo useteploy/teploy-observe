@@ -14,6 +14,51 @@ REPO="useteploy/teploy-observe"
 PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAHzMEb0L9K+7ea7HToYTCLAInCvIaumZ90j6pXGa5Esw=
 -----END PUBLIC KEY-----'
+MLDSA_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
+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
+NKkWOzDi
+-----END PUBLIC KEY-----'
+MANIFEST_CONTEXT=teploy-observe-manifest-v1
 
 log() { printf '\033[1;34m==\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!!\033[0m %s\n' "$*" >&2; }
@@ -60,6 +105,47 @@ resolve_release() {
   RELEASE_URL="https://github.com/$REPO/releases/download/$TAG"
 }
 
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# manifest_sha256 FILENAME prints the signed SHA-256 the manifest gives for a
+# release file (targets are flat JSON objects, one per file).
+manifest_sha256() {
+  grep -o "{\"filename\":\"$1\"[^}]*}" "$TMP/manifest.json" |
+    sed -n 's/.*"sha256":"\([0-9a-f]\{64\}\)".*/\1/p'
+}
+
+# verify_manifest requires the dual-signed release manifest: the Ed25519
+# signature always, and the ML-DSA-65 (post-quantum) signature whenever this
+# OpenSSL supports ML-DSA (3.5 or newer). It binds checksums.txt and the
+# archive to the signed manifest. A release without a manifest is refused.
+verify_manifest() {
+  printf '%s\n' "$MLDSA_PUBLIC_KEY" > "$TMP/release-mldsa65.pub"
+  curl -fsSL -o "$TMP/manifest.json" "$RELEASE_URL/manifest.json" || die "release has no signed manifest; refusing to install"
+  curl -fsSL -o "$TMP/manifest.ed25519.sig" "$RELEASE_URL/manifest.ed25519.sig" || die "release manifest is missing its Ed25519 signature"
+  curl -fsSL -o "$TMP/manifest.mldsa65.sig" "$RELEASE_URL/manifest.mldsa65.sig" || die "release manifest is missing its ML-DSA-65 signature"
+  openssl pkeyutl -verify -pubin -inkey "$TMP/release.pub" -rawin \
+    -in "$TMP/manifest.json" -sigfile "$TMP/manifest.ed25519.sig" >/dev/null 2>&1 ||
+    die "release manifest Ed25519 signature verification failed"
+  if openssl list -signature-algorithms 2>/dev/null | grep -qi 'ML-DSA-65'; then
+    openssl pkeyutl -verify -pubin -inkey "$TMP/release-mldsa65.pub" -rawin \
+      -in "$TMP/manifest.json" -sigfile "$TMP/manifest.mldsa65.sig" \
+      -pkeyopt "context-string:$MANIFEST_CONTEXT" >/dev/null 2>&1 ||
+      die "release manifest ML-DSA-65 signature verification failed"
+    log "Release signatures verified (Ed25519 + ML-DSA-65)"
+  else
+    warn "this OpenSSL has no ML-DSA support (needs 3.5+); verified the Ed25519 signature only"
+  fi
+  grep -q "\"version\":\"$VERSION\"" "$TMP/manifest.json" || die "signed manifest is for a different version"
+  [ "$(manifest_sha256 checksums.txt)" = "$(sha256_of "$TMP/checksums.txt")" ] ||
+    die "checksums.txt does not match the signed manifest"
+}
+
 verify_release() {
   TMP=$(mktemp -d)
   trap cleanup EXIT
@@ -71,6 +157,7 @@ verify_release() {
   openssl pkeyutl -verify -pubin -inkey "$TMP/release.pub" -rawin \
     -in "$TMP/checksums.txt" -sigfile "$TMP/checksums.txt.sig" >/dev/null 2>&1 ||
     die "release signature verification failed; use Homebrew if this OpenSSL lacks Ed25519 support"
+  verify_manifest
 
   HASH_COUNT=$(awk -v asset="$ASSET" '$2 == asset || $2 == "*" asset { count++ } END { print count + 0 }' "$TMP/checksums.txt")
   [ "$HASH_COUNT" -eq 1 ] || die "expected exactly one checksum for $ASSET"
@@ -78,12 +165,9 @@ verify_release() {
 
   log "Downloading $ASSET"
   curl -fSL -o "$TMP/$ASSET" "$RELEASE_URL/$ASSET" || die "release download failed"
-  if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_HASH=$(sha256sum "$TMP/$ASSET" | awk '{print $1}')
-  else
-    ACTUAL_HASH=$(shasum -a 256 "$TMP/$ASSET" | awk '{print $1}')
-  fi
+  ACTUAL_HASH=$(sha256_of "$TMP/$ASSET")
   [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ] || die "release checksum verification failed"
+  [ "$ACTUAL_HASH" = "$(manifest_sha256 "$ASSET")" ] || die "archive does not match the signed manifest"
 
   tar -xzf "$TMP/$ASSET" -C "$TMP"
   [ -f "$TMP/observe" ] && [ ! -L "$TMP/observe" ] || die "archive missing regular observe binary"

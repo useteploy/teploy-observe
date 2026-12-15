@@ -24,13 +24,11 @@ var stableRootJSON []byte
 // StableRootSHA256 pins the embedded root bytes; a test checks it.
 const StableRootSHA256 = "2e3166b00de81cdb473c65d8aefb47f9c42929b6ef28371074a3ef869a6ff16d"
 
-// requireDualSignature is the staged rollout switch. Release N (the first
-// release whose updater understands dual signatures) accepts a release that
-// carries a valid dual-signed manifest (both signatures required) and still
-// accepts legacy Ed25519-only releases, so installed clients can always reach
-// N. Release N+1 sets this to true, after which a release without a valid
-// Ed25519 + ML-DSA-65 manifest is refused.
-const requireDualSignature = false
+// requireDualSignature is the staged rollout switch. v0.2.4 (release N)
+// accepted a valid dual-signed manifest and still accepted legacy
+// Ed25519-only releases so installed clients could reach it. Since v0.2.5
+// (N+1) a release without a valid Ed25519 + ML-DSA-65 manifest is refused.
+const requireDualSignature = true
 
 // Release authentication modes reported by AuthenticateRelease.
 const (

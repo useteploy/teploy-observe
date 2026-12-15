@@ -338,7 +338,11 @@ func TestStableEmitGateFixture(t *testing.T) {
 	delete(legacy, PilotManifestFile)
 	delete(legacy, PilotEdSignature)
 	delete(legacy, PilotPQSignature)
-	add("legacy", "accept|mode="+ModeLegacy, legacy)
+	if requireDualSignature {
+		add("legacy", "reject|release lacks the required dual-signed manifest.json", legacy)
+	} else {
+		add("legacy", "accept|mode="+ModeLegacy, legacy)
+	}
 	edOnly := build(f, nil, nil)
 	delete(edOnly, PilotPQSignature)
 	add("ed25519-only", "reject|"+PilotPQSignature, edOnly)

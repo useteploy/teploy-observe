@@ -4,6 +4,18 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+## v0.2.5 — 2026-12-14
+
+### Security
+
+- `observe upgrade` and `observe verify-release` now require a dual-signed
+  release (Ed25519 + ML-DSA-65). A legacy Ed25519-only release without
+  `manifest.json` is refused. This is the planned N+1 step after v0.2.4.
+- `scripts/install.sh` now requires the signed release manifest, verifies its
+  Ed25519 signature and, on OpenSSL 3.5 or newer, its ML-DSA-65 signature
+  (warning when OpenSSL has no ML-DSA), and binds `checksums.txt` and the
+  archive to the manifest's signed digests.
+
 ## v0.2.4 — 2026-12-06
 
 ### Security

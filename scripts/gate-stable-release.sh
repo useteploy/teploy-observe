@@ -6,9 +6,9 @@
 # For each exact proposed archive, extracts its `observe` executable and runs
 # that executable's own `observe verify-release` (the code path `observe
 # upgrade` uses) against release fixtures signed by temporary stable-channel
-# keys. The executable must accept a valid Ed25519 + ML-DSA-65 release and a
-# legacy Ed25519-only release (rollout release N), and must reject a manifest
-# missing either signature, bad signatures on either algorithm, a bad legacy
+# keys. The executable must accept a valid Ed25519 + ML-DSA-65 release and,
+# since v0.2.5 (rollout N+1), reject a legacy Ed25519-only release; it must
+# also reject a manifest missing either signature, bad signatures on either algorithm, a bad legacy
 # signature, a staging-scoped manifest, an expired manifest and checksums not
 # covered by the manifest. It must also report the embedded production root
 # committed in internal/upgrade/stable-root.json and its own release version.

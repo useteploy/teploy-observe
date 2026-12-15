@@ -189,15 +189,26 @@ func TestReleaseClientPrepare(t *testing.T) {
 	}
 	current, _ := ParseVersion("1.0.0")
 	release, err := client.Prepare(context.Background(), "latest", current)
-	if err != nil {
-		t.Fatal(err)
+	if !requireDualSignature {
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release.Close()
+		if Compare(release.Version, target) != 0 {
+			t.Fatalf("prepared version %s, want %s", release.Version, target)
+		}
+		if client.LastMode != ModeLegacy {
+			t.Fatalf("mode %q, want legacy", client.LastMode)
+		}
+		return
 	}
-	defer release.Close()
-	if Compare(release.Version, target) != 0 {
-		t.Fatalf("prepared version %s, want %s", release.Version, target)
+	// N+1: a legacy Ed25519-only release (no manifest.json) is refused.
+	if err == nil {
+		release.Close()
+		t.Fatal("legacy release without a dual-signed manifest was accepted")
 	}
-	if client.LastMode != ModeLegacy {
-		t.Fatalf("mode %q, want legacy", client.LastMode)
+	if !strings.Contains(err.Error(), "dual-signed manifest") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
