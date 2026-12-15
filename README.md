@@ -438,7 +438,8 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `OBSERVE_SEED_DEMO` | (unset) | Set to `true` for first-boot demo seeding (off by default; also on when demo mode is set). |
 | `OBSERVE_RATE_LIMIT` | `1000` | Default per-site events/sec. Per-site overrides via API. |
 | `OBSERVE_INGEST_GLOBAL_RATE_LIMIT` | `5000` | Instance-wide keyed-ingest requests/sec (burst 2x) admitted to API-key validation. Checked before any database work, together with a per-IP bucket of `OBSERVE_RATE_LIMIT`. Failed key lookups are additionally cached (30 s) and budgeted per IP (60/min) and instance-wide (50/s, after which only recently valid keys are looked up). `0` disables the global bucket. |
-| `OBSERVE_TRUSTED_PROXIES` | (unset) | Comma-separated CIDRs/IPs whose `X-Forwarded-For` / `X-Real-Ip` are trusted for client-IP extraction. Empty trusts none (peer address) so clients can't spoof their IP to evade per-IP rate limiting. |
+| `OBSERVE_TRUSTED_PROXIES` | (unset) | Comma-separated CIDRs/IPs whose `X-Forwarded-For` / `X-Real-Ip` are trusted for client-IP extraction on the dashboard listener (`OBSERVE_ADDR`). Empty trusts none (peer address) so clients can't spoof their IP to evade per-IP rate limiting or the login limiter. List the proxy's own addresses only; ranges wider than /24 (IPv4) or /64 (IPv6), loopback aside, are logged as a warning at startup. |
+| `OBSERVE_INGEST_TRUSTED_PROXIES` | `OBSERVE_TRUSTED_PROXIES` | The same list for requests on the ingest listener (`OBSERVE_INGEST_ADDR`), typically the address(es) the tunnel or edge proxy connects from. Set this and leave `OBSERVE_TRUSTED_PROXIES` empty when nothing proxies the dashboard. |
 | `OBSERVE_BUFFER_SIZE` | `100000` | Max buffered events in memory. |
 | `OBSERVE_FLUSH_SIZE` | `500` | Flush threshold (events). |
 | `OBSERVE_FLUSH_INTERVAL_MS` | `2000` | Flush threshold (time). |

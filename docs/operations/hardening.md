@@ -82,7 +82,13 @@ are honored. Compose defaults it to `172.30.10.2/32`, Caddy's fixed address on
 the project-private `frontend` subnet, so no other container is trusted.
 Behind a different proxy, set it to that proxy's address only; an overly broad
 range lets any client spoof its IP and evade rate limits and IP-based audit
-data. `OBSERVE_PUBLIC_URL` sets the canonical external URL used for generated
+data; Observe logs a warning at startup for any non-loopback entry wider than
+/24 (IPv4) or /64 (IPv6). The ingest listener has its own list,
+`OBSERVE_INGEST_TRUSTED_PROXIES` (default: the same as
+`OBSERVE_TRUSTED_PROXIES`): when only the ingest port sits behind a tunnel,
+set that one to the tunnel's source addresses and leave
+`OBSERVE_TRUSTED_PROXIES` empty. Password sign-in is also limited per account
+(10 failures per 15 minutes), whatever client IP the attempts claim. `OBSERVE_PUBLIC_URL` sets the canonical external URL used for generated
 links (share links, SSO redirects).
 
 ## Ingest listener separation

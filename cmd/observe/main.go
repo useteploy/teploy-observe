@@ -618,6 +618,16 @@ func main() {
 	// so the lifecycle hook below can close over both — the handler is built at
 	// OnStart, once every route is registered.
 	var ingestSrv *http.Server
+	// Security audit 2026-12 (O-7): X-Forwarded-For is honored per listener,
+	// and a range wide enough to hold ordinary clients is called out loudly.
+	dashboardProxies := ingest.ParseTrustedProxies(cfg.TrustedProxies)
+	ingestProxies := ingest.ParseTrustedProxies(cfg.IngestTrustedProxies)
+	for name, nets := range map[string][]*net.IPNet{"OBSERVE_TRUSTED_PROXIES": dashboardProxies, "OBSERVE_INGEST_TRUSTED_PROXIES": ingestProxies} {
+		if broad := ingest.BroadTrustedProxies(nets); len(broad) > 0 {
+			logger.Warn("trusted-proxy ranges are broad: every address in them can set X-Forwarded-For and choose its own client IP (rate limits, login lockout, audit). List only the proxy's own addresses.",
+				"env", name, "ranges", strings.Join(broad, ","))
+		}
+	}
 	bgWorkers := jobs.NewWorkerGroup(logger)
 	var app *neutron.App
 	app = neutron.New(
@@ -800,7 +810,7 @@ func main() {
 		// OTLP/gRPC receiver (OBSERVE_OTLP_GRPC_ADDR, default off); configured
 		// below once its dependencies exist. See otlpgrpc_wiring.go.
 		neutron.WithLifecycle(otlpGRPCHook(logger)),
-		neutron.WithMiddleware(ingest.RequestInfoMiddleware(ingest.ParseTrustedProxies(cfg.TrustedProxies))),
+		neutron.WithMiddleware(ingest.RequestInfoMiddlewarePerListener(dashboardProxies, ingestProxies, viaIngestListener)),
 		neutron.WithMiddleware(queryRefusalMetadata),
 		neutron.WithMiddleware(securityHeadersMiddleware(strings.HasPrefix(cfg.PublicURL, "https://"))),
 		neutron.WithMiddleware(config.DemoModeMiddleware(cfg.DemoMode)),
@@ -828,7 +838,9 @@ func main() {
 	// IP-keyed rate limit on login throttles password brute-force (10/min/IP).
 	loginLimiter := ingest.NewRateLimiter(10, time.Minute, 10)
 	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware)
-	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc),
+	// Plus a per-account failure budget (10 per 15 min) that no choice of
+	// client IP can reset (security audit 2026-12, O-7).
+	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(10, 15*time.Minute)),
 		neutron.WithTags("auth"),
 		neutron.WithSummary("Login and receive JWT token"),
 	)
@@ -2414,12 +2426,22 @@ type loginResponse struct {
 	Token string `json:"token"`
 }
 
-func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service) neutron.HandlerFunc[loginInput, loginResponse] {
+func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service, accounts *accountLoginLimiter) neutron.HandlerFunc[loginInput, loginResponse] {
 	return func(ctx context.Context, input loginInput) (loginResponse, error) {
 		if input.Username == "" || input.Password == "" {
 			return loginResponse{}, neutron.ErrBadRequest("username and password required")
 		}
+		if accounts != nil && accounts.Locked(input.Username) {
+			return loginResponse{}, neutron.ErrRateLimited("too many failed sign-in attempts for this account; try again later")
+		}
 		token, err := authSvc.Login(ctx, input.Username, input.Password)
+		if accounts != nil {
+			if err != nil {
+				accounts.Failed(input.Username)
+			} else {
+				accounts.Succeeded(input.Username)
+			}
+		}
 		// Best-effort audit: record who attempted to log in and whether it
 		// succeeded. A failed audit write must never block (or fail) a login,
 		// so the error is intentionally dropped. R42 (round 4): the resolved

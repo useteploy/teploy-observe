@@ -45,8 +45,23 @@ func ParseTrustedProxies(csv string) []*net.IPNet {
 // trusted proxies (the default) the peer address is always used, so a client
 // cannot spoof its IP to obtain a fresh rate-limit bucket.
 func RequestInfoMiddleware(trusted []*net.IPNet) func(http.Handler) http.Handler {
+	return RequestInfoMiddlewarePerListener(trusted, trusted, nil)
+}
+
+// RequestInfoMiddlewarePerListener is RequestInfoMiddleware with a separate
+// trusted-proxy list for requests that arrived on the public ingest listener
+// (onIngest reports that). The dashboard listener is normally reached
+// directly over a private network, so it usually trusts no proxy at all,
+// while the ingest listener sits behind a tunnel or edge proxy whose
+// address it must trust - one shared list made every tailnet/LAN client a
+// "proxy" on both (security audit 2026-12, O-7).
+func RequestInfoMiddlewarePerListener(dashboard, ingestTrusted []*net.IPNet, onIngest func(*http.Request) bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			trusted := dashboard
+			if onIngest != nil && onIngest(r) {
+				trusted = ingestTrusted
+			}
 			ip := extractClientIP(r, trusted)
 			ua := r.Header.Get("User-Agent")
 			ctx := context.WithValue(r.Context(), keyClientIP, ip)
@@ -54,6 +69,24 @@ func RequestInfoMiddleware(trusted []*net.IPNet) func(http.Handler) http.Handler
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// BroadTrustedProxies returns the entries of trusted that cover far more
+// than a proxy's own address: IPv4 shorter than /24 or IPv6 shorter than
+// /64, loopback excepted. Every address in such a range can set
+// X-Forwarded-For and pick its own client IP, defeating per-IP limits.
+func BroadTrustedProxies(trusted []*net.IPNet) []string {
+	var out []string
+	for _, n := range trusted {
+		if n.IP.IsLoopback() {
+			continue
+		}
+		ones, bits := n.Mask.Size()
+		if (bits == 32 && ones < 24) || (bits == 128 && ones < 64) {
+			out = append(out, n.String())
+		}
+	}
+	return out
 }
 
 func isTrusted(ip net.IP, trusted []*net.IPNet) bool {

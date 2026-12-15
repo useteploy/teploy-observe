@@ -75,6 +75,12 @@ type Config struct {
 	// extraction. Empty (default) means trust none — use the peer address —
 	// so a client can't spoof its IP to evade per-IP rate limiting.
 	TrustedProxies string
+	// IngestTrustedProxies is the same list for requests on the public
+	// ingest listener (OBSERVE_INGEST_TRUSTED_PROXIES). Unset, it falls
+	// back to TrustedProxies. Set it to the tunnel/edge proxy addresses
+	// only, and leave TrustedProxies empty when nothing proxies the
+	// dashboard listener (security audit 2026-12, O-7).
+	IngestTrustedProxies string
 
 	// Auth
 	JWTSecret     string
@@ -104,11 +110,13 @@ func Load() Config {
 		SessionSalt:    envOr("OBSERVE_SESSION_SALT", ""),
 		RateLimit:      1000,
 		TrustedProxies: envOr("OBSERVE_TRUSTED_PROXIES", ""),
-		JWTSecret:      envOr("OBSERVE_JWT_SECRET", ""),
-		AuditKey:       envOr("OBSERVE_AUDIT_KEY", ""),
-		AdminUser:      envOr("OBSERVE_ADMIN_USER", "admin"),
-		AdminPassword:  envOr("OBSERVE_ADMIN_PASSWORD", ""),
-		DemoMode:       envOr("OBSERVE_DEMO_MODE", "") == "true",
+		IngestTrustedProxies: envOr("OBSERVE_INGEST_TRUSTED_PROXIES",
+			envOr("OBSERVE_TRUSTED_PROXIES", "")),
+		JWTSecret:     envOr("OBSERVE_JWT_SECRET", ""),
+		AuditKey:      envOr("OBSERVE_AUDIT_KEY", ""),
+		AdminUser:     envOr("OBSERVE_ADMIN_USER", "admin"),
+		AdminPassword: envOr("OBSERVE_ADMIN_PASSWORD", ""),
+		DemoMode:      envOr("OBSERVE_DEMO_MODE", "") == "true",
 	}
 	var err error
 	set := func(key string, def int, dst *int) {
