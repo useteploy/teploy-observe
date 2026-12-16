@@ -27,7 +27,7 @@ func TestConcurrentGuessesGetOneAttemptPerOpening(t *testing.T) {
 	l := newAccountLoginLimiter(3, 15*time.Minute)
 	l.now = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
 	svc := &slowWrongLogin{}
-	h := loginHandler(svc, nopAudit{}, l)
+	h := loginHandler(svc, nopAudit{}, l, nil)
 	guess := func() { _, _ = h(context.Background(), loginInput{Username: "admin", Password: "guess"}) }
 
 	burst := func() int64 {

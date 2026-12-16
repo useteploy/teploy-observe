@@ -881,10 +881,12 @@ func main() {
 	// --- Auth API (public) ---
 	// IP-keyed rate limit on login throttles password brute-force (10/min/IP).
 	loginLimiter := ingest.NewRateLimiter(10, time.Minute, 10)
-	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware)
+	loginDevices := newLoginDeviceCookies(cfg.JWTSecret, strings.HasPrefix(cfg.PublicURL, "https://"))
+	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware, loginDevices.Middleware)
 	// Plus a per-account failure budget (10 per 15 min) that no choice of
-	// client IP can reset (security audit 2026-12, O-7).
-	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(5, 15*time.Minute)),
+	// client IP can reset (security audit 2026-12, O-7); a browser holding
+	// a device cookie for the account is exempt from it (login_device.go).
+	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(5, 15*time.Minute), loginDevices),
 		neutron.WithTags("auth"),
 		neutron.WithSummary("Login and receive JWT token"),
 	)
@@ -2516,7 +2518,7 @@ type passwordLoginer interface {
 	Login(ctx context.Context, username, password string) (string, error)
 }
 
-func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *accountLoginLimiter) neutron.HandlerFunc[loginInput, loginResponse] {
+func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *accountLoginLimiter, devices *loginDeviceCookies) neutron.HandlerFunc[loginInput, loginResponse] {
 	return func(ctx context.Context, input loginInput) (loginResponse, error) {
 		if input.Username == "" || input.Password == "" {
 			return loginResponse{}, neutron.ErrBadRequest("username and password required")
@@ -2524,7 +2526,12 @@ func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *acc
 		// Check and charge in one step, before bcrypt (see Begin): when the
 		// account's delay expires only one concurrent attempt goes through.
 		var charge loginCharge
-		if accounts != nil {
+		// A browser that signed in to this account before (valid device
+		// cookie) is not subject to the per-account delay, so someone
+		// guessing the admin's password cannot keep the admin out.
+		ld := loginDeviceFrom(ctx)
+		trustedDevice := ld != nil && devices.valid(ld.presented, input.Username)
+		if accounts != nil && !trustedDevice {
 			var wait time.Duration
 			if wait, charge = accounts.Begin(input.Username); wait > 0 {
 				return loginResponse{}, neutron.ErrRateLimited(fmt.Sprintf("too many failed sign-in attempts for this account; try again in %d s", int(wait.Seconds()+0.999)))
@@ -2541,6 +2548,9 @@ func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *acc
 			case err == nil:
 				accounts.Succeeded(input.Username)
 			}
+		}
+		if err == nil && ld != nil && devices != nil {
+			ld.issueFor = input.Username
 		}
 		// Best-effort audit: record who attempted to log in and whether it
 		// succeeded. A failed audit write must never block (or fail) a login,

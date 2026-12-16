@@ -105,7 +105,7 @@ func (nopAudit) Record(context.Context, audit.AuditEvent) error { return nil }
 func TestLoginOutageDoesNotCountTowardTheDelay(t *testing.T) {
 	l := newAccountLoginLimiter(1, 15*time.Minute)
 	svc := &fakeLogin{err: fmt.Errorf("%w: principals: username lookup: dial tcp: refused", auth.ErrAuthUnavailable)}
-	h := loginHandler(svc, nopAudit{}, l)
+	h := loginHandler(svc, nopAudit{}, l, nil)
 	for i := 0; i < 20; i++ {
 		_, err := h(context.Background(), loginInput{Username: "admin", Password: "correct horse"})
 		if err == nil {
