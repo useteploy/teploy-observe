@@ -243,3 +243,46 @@ func TestDeviceCookieDiesWithAPasswordChange(t *testing.T) {
 		}
 	}
 }
+
+// Final review, low: an ordinary user can mint any number of device cookies
+// for their own account and spend one wrong password on each. That must
+// only displace their own entries - the owner's cookie stays trusted - and
+// the map stays bounded per account.
+func TestOneAccountCannotFloodTheDeviceMap(t *testing.T) {
+	devices := newLoginDeviceCookies("test-secret-test-secret-test-secret!", false, fixedStamp("cred"))
+	clock := time.Now()
+	devices.now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
+	ctx := context.Background()
+
+	var first, last string
+	for i := 0; i < deviceMaxTracked+100; i++ {
+		c := devices.issue("mallory", newDeviceID(), "cred")
+		if i == 0 {
+			first = c
+		}
+		last = c
+		devices.trust(ctx, c, "mallory") // one wrong password each
+	}
+	devices.mu.Lock()
+	n, perMallory := len(devices.fails), len(devices.byAccount[accountKey("mallory")])
+	devices.mu.Unlock()
+	if perMallory > deviceMaxPerAccount || n > deviceMaxPerAccount {
+		t.Fatalf("one account holds %d of %d tracked devices, want at most %d", perMallory, n, deviceMaxPerAccount)
+	}
+
+	owner := devices.issue("admin", newDeviceID(), "cred")
+	if _, trusted := devices.trust(ctx, owner, "admin"); !trusted {
+		t.Fatal("the owner's device cookie is untrusted after another account flooded the map")
+	}
+	// The flooding account's newest cookie still counts; its oldest entry
+	// was evicted (a fresh count), which only that account can cause.
+	if _, trusted := devices.trust(ctx, last, "mallory"); !trusted {
+		t.Fatal("the flooding account's newest cookie was not trusted")
+	}
+	devices.mu.Lock()
+	_, kept := devices.fails[strings.Split(first, ".")[1]]
+	devices.mu.Unlock()
+	if kept {
+		t.Fatal("the flooding account's oldest entry was not evicted")
+	}
+}

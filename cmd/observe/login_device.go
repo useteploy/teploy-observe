@@ -32,11 +32,19 @@ import (
 // before bcrypt like the per-account limit; after deviceMaxFails of them
 // within deviceFailWindow the cookie stops being trusted and its requests
 // take the normal per-account path. A successful sign-in clears the count.
+// At most deviceMaxPerAccount devices are tracked per account (its oldest
+// entry is evicted), so one account cannot fill the instance-wide map and
+// leave every other account's cookies untrusted.
 const loginDeviceCookieName = "obs_login_device"
 
 const (
 	deviceMaxFails   = 5
 	deviceFailWindow = 24 * time.Hour
+	// deviceMaxPerAccount bounds the devices tracked for one account; past
+	// it the account's oldest entry is evicted, so an account flooding the
+	// map with its own cookies only displaces its own entries.
+	deviceMaxPerAccount = 20
+	// deviceMaxTracked is the instance-wide backstop.
 	deviceMaxTracked = 10000
 )
 
@@ -49,13 +57,15 @@ type loginDeviceCookies struct {
 	// nil disables device cookies: none is trusted or issued.
 	stamp func(ctx context.Context, username string) (string, error)
 
-	mu    sync.Mutex
-	fails map[string]deviceFails
+	mu        sync.Mutex
+	fails     map[string]deviceFails
+	byAccount map[string]map[string]struct{} // account key -> device ids in fails
 }
 
 type deviceFails struct {
-	n    int
-	last time.Time
+	n       int
+	last    time.Time
+	account string // accountKey of the cookie's user
 }
 
 // newLoginDeviceCookies derives the signing key from secret (the JWT
@@ -71,7 +81,7 @@ func newLoginDeviceCookies(secret string, secure bool, stamp func(context.Contex
 	m.Write([]byte("observe login device cookie v2"))
 	return &loginDeviceCookies{
 		key: m.Sum(nil), secure: secure, ttl: 180 * 24 * time.Hour, now: time.Now,
-		stamp: stamp, fails: map[string]deviceFails{},
+		stamp: stamp, fails: map[string]deviceFails{}, byAccount: map[string]map[string]struct{}{},
 	}
 }
 
@@ -141,27 +151,60 @@ func (d *loginDeviceCookies) trust(ctx context.Context, value, username string) 
 	now := d.now()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	account := accountKey(username)
 	e, seen := d.fails[id]
 	if seen && now.Sub(e.last) >= deviceFailWindow {
+		d.forgetLocked(id)
 		e, seen = deviceFails{}, false
 	}
 	if e.n >= deviceMaxFails {
 		return id, false
 	}
-	if !seen && len(d.fails) >= deviceMaxTracked {
-		for k, v := range d.fails {
-			if now.Sub(v.last) >= deviceFailWindow {
-				delete(d.fails, k)
+	if !seen {
+		// Make room within the account first: its oldest entry goes.
+		if ids := d.byAccount[account]; len(ids) >= deviceMaxPerAccount {
+			oldest := ""
+			for k := range ids {
+				if oldest == "" || d.fails[k].last.Before(d.fails[oldest].last) {
+					oldest = k
+				}
 			}
+			d.forgetLocked(oldest)
 		}
 		if len(d.fails) >= deviceMaxTracked {
-			// Full of live entries: not trusted, so the request takes
-			// the per-account path rather than going uncounted.
-			return id, false
+			for k, v := range d.fails {
+				if now.Sub(v.last) >= deviceFailWindow {
+					d.forgetLocked(k)
+				}
+			}
+			if len(d.fails) >= deviceMaxTracked {
+				// Full of live entries: not trusted, so the request takes
+				// the per-account path rather than going uncounted.
+				return id, false
+			}
 		}
 	}
-	d.fails[id] = deviceFails{n: e.n + 1, last: now}
+	d.fails[id] = deviceFails{n: e.n + 1, last: now, account: account}
+	if d.byAccount[account] == nil {
+		d.byAccount[account] = map[string]struct{}{}
+	}
+	d.byAccount[account][id] = struct{}{}
 	return id, true
+}
+
+// forgetLocked drops id's entry from both maps. d.mu must be held.
+func (d *loginDeviceCookies) forgetLocked(id string) {
+	e, ok := d.fails[id]
+	if !ok {
+		return
+	}
+	delete(d.fails, id)
+	if ids := d.byAccount[e.account]; ids != nil {
+		delete(ids, id)
+		if len(ids) == 0 {
+			delete(d.byAccount, e.account)
+		}
+	}
 }
 
 // refund hands back the attempt trust charged (the store was unavailable).
@@ -170,7 +213,7 @@ func (d *loginDeviceCookies) refund(id string) {
 	defer d.mu.Unlock()
 	if e, ok := d.fails[id]; ok {
 		if e.n <= 1 {
-			delete(d.fails, id)
+			d.forgetLocked(id)
 		} else {
 			e.n--
 			d.fails[id] = e
@@ -188,7 +231,7 @@ func (d *loginDeviceCookies) succeeded(ctx context.Context, id, username string)
 	}
 	if id != "" {
 		d.mu.Lock()
-		delete(d.fails, id)
+		d.forgetLocked(id)
 		d.mu.Unlock()
 	} else {
 		id = newDeviceID()
