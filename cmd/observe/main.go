@@ -486,6 +486,12 @@ func main() {
 	aiSvc := aiquery.NewService(db, logger)
 	aiSchema := aiquery.NewSchemaCard(db)
 	scheduledExportSvc := jobs.NewExportService(db, explorerSvc, logger)
+	// Security audit 2026-12 (O-4): both clients now go through the SSRF
+	// guard. A destination saved before the guard, on a private network the
+	// operator has not allowlisted, would start failing at its next use; say
+	// so at boot instead.
+	aiSvc.WarnRefusedEndpoint(ctx)
+	scheduledExportSvc.WarnRefusedDestinations(ctx)
 	// Audit chain keys (F46). One signer, resolved in order:
 	// OBSERVE_AUDIT_KEY (dedicated, base64 >=32 bytes), the persistent
 	// generated key file (data/audit.key — every install's chain is keyed
@@ -2682,8 +2688,11 @@ type createAPIKeyInput struct {
 	SiteID string `path:"site_id"`
 	Label  string `json:"label"`
 	// Scopes selects the key's capabilities (R07, round 4): "telemetry"
-	// (default — keyed ingest) and/or "publish" (source-map upload, the
-	// CI-only capability). Omitted = telemetry-only.
+	// (default — every keyed ingest route; a SERVER key that must stay off
+	// public pages) and/or "publish" (source-map upload, the CI-only
+	// capability), or exactly ["browser"] for the key embedded in pages
+	// (security audit 2026-12, O-6): page telemetry only. Omitted =
+	// telemetry-only.
 	Scopes []string `json:"scopes"`
 }
 
@@ -3745,6 +3754,10 @@ func aiConfigGetHandler(svc *aiquery.Service) http.HandlerFunc {
 	}
 }
 
+// aiConfigPutHandler saves the LLM connection settings. A refusal for what
+// the admin asked for — an endpoint the SSRF guard would only ever block, or
+// a moved endpoint with the key left blank (security audit 2026-12, O-4) —
+// is a 400 with the reason, not a 500: the form shows it.
 func aiConfigPutHandler(svc *aiquery.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input aiquery.Config
@@ -3753,6 +3766,10 @@ func aiConfigPutHandler(svc *aiquery.Service) http.HandlerFunc {
 			return
 		}
 		if err := svc.SetConfig(r.Context(), input); err != nil {
+			if errors.Is(err, aiquery.ErrKeyRequired) || errors.Is(err, aiquery.ErrInvalidEndpoint) {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

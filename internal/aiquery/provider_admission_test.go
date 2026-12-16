@@ -27,7 +27,7 @@ func TestGenerateSharesProviderBudgetAcrossServices(t *testing.T) {
 	defer provider.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	services := []*Service{NewService(nil, slog.Default()), NewService(nil, slog.Default())}
+	services := []*Service{NewServiceWithAllow(nil, slog.Default(), loopbackAllow(t)), NewServiceWithAllow(nil, slog.Default(), loopbackAllow(t))}
 	for _, svc := range services {
 		svc.generateConfig = func(context.Context) (Config, error) {
 			return Config{APIKey: "synthetic", Endpoint: provider.URL, Model: "fixture"}, nil
@@ -71,7 +71,7 @@ func TestGenerateRateLimitStopsProvider(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"SELECT 1"}}]}`)
 	}))
 	defer provider.Close()
-	svc := NewService(nil, slog.Default())
+	svc := NewServiceWithAllow(nil, slog.Default(), loopbackAllow(t))
 	svc.generateConfig = func(context.Context) (Config, error) {
 		return Config{APIKey: "synthetic", Endpoint: provider.URL, Model: "fixture"}, nil
 	}

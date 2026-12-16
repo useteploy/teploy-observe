@@ -23,9 +23,12 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -39,8 +42,19 @@ import (
 
 	"github.com/useteploy/teploy-observe/internal/dbutil"
 	"github.com/useteploy/teploy-observe/internal/explorer"
+	"github.com/useteploy/teploy-observe/internal/netsafe"
 	"github.com/useteploy/teploy-observe/internal/secretbox"
 )
+
+// DestinationAllowEnv names the operator allowlist for private export
+// destinations (a LAN MinIO, an in-network R2-compatible store). See
+// exportDestinationAllow.
+const DestinationAllowEnv = "OBSERVE_EXPORT_ALLOW_CIDRS"
+
+// ErrRefusedDestination marks an export destination the SSRF guard refuses:
+// one naming a non-public address the operator has not allowlisted. Its
+// message is safe to show the admin and names the setting.
+var ErrRefusedDestination = errors.New("export destination refused")
 
 // S3Destination is the encrypted-at-rest config payload for S3/R2 exports.
 type S3Destination struct {
@@ -138,6 +152,11 @@ type ExportService struct {
 	explorer *explorer.ExplorerService
 	logger   *slog.Logger
 
+	// allow is the operator-declared set of private networks a destination
+	// may live in; httpClient is the guarded client the S3 SDK uses.
+	allow      netsafe.Allow
+	httpClient *http.Client
+
 	// Retry policy (the outbox defaults). Tests tune these directly.
 	maxAttempts int
 	backoffBase time.Duration
@@ -145,6 +164,23 @@ type ExportService struct {
 }
 
 func NewExportService(db *nucleus.Client, ex *explorer.ExplorerService, logger *slog.Logger) *ExportService {
+	return NewExportServiceWithAllow(db, ex, logger, exportDestinationAllow())
+}
+
+// NewExportServiceWithAllow is NewExportService with an explicit destination
+// allowlist.
+//
+// Security audit 2026-12 (O-4): the S3 client goes through the SSRF guard
+// (netsafe). The destination is admin-configured and the stored access key
+// signs every request to it, so an endpoint pointed at an internal host let
+// an admin session PUT a body of its own shaping to any container on the
+// instance's network, and the error text made the instance a port-scan
+// oracle. The guard refuses loopback, RFC1918, link-local (cloud metadata)
+// and CGNAT addresses at DIAL time, so a name that resolves public now and
+// private later is caught too. allow is the operator's declared exception
+// for storage that genuinely lives on a private network; empty is the
+// public-only posture.
+func NewExportServiceWithAllow(db *nucleus.Client, ex *explorer.ExplorerService, logger *slog.Logger, allow netsafe.Allow) *ExportService {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -152,10 +188,74 @@ func NewExportService(db *nucleus.Client, ex *explorer.ExplorerService, logger *
 		db:          db,
 		explorer:    ex,
 		logger:      logger,
+		allow:       allow,
+		httpClient:  exportHTTPClient(allow),
 		maxAttempts: 5,
 		backoffBase: time.Minute,
 		backoffCap:  30 * time.Minute,
 	}
+}
+
+// exportDestinationAllow reads OBSERVE_EXPORT_ALLOW_CIDRS. A malformed value
+// is logged and IGNORED (the posture stays public-only), never half-applied.
+func exportDestinationAllow() netsafe.Allow {
+	raw := strings.TrimSpace(os.Getenv(DestinationAllowEnv))
+	if raw == "" {
+		return nil
+	}
+	allow, err := netsafe.ParseAllow(raw)
+	if err != nil {
+		slog.Error(DestinationAllowEnv+" is malformed and was ignored; export destinations stay limited to public addresses",
+			"error", err)
+		return nil
+	}
+	return allow
+}
+
+// validateDestination refuses a destination whose endpoint names an address
+// the guard would only ever block (security audit 2026-12, O-4). A blank
+// endpoint is AWS itself and always allowed. A hostname that resolves to a
+// private address is the dial-time guard's to catch; the run then fails
+// with the same reason recorded on the run row.
+func (s *ExportService) validateDestination(dest S3Destination) error {
+	if dest.Endpoint == "" {
+		return nil
+	}
+	if err := netsafe.ValidateDestination(dest.Endpoint, s.allow); err != nil {
+		return fmt.Errorf("%w: %v; to export to storage on a private network (a LAN MinIO or an in-network S3-compatible store), list its address or CIDR in %s",
+			ErrRefusedDestination, err, DestinationAllowEnv)
+	}
+	return nil
+}
+
+// WarnRefusedDestinations logs, once at startup, every enabled export whose
+// destination the guard will refuse (a destination saved before the guard
+// existed, on a network the operator has not allowlisted). Without it the
+// first sign would be a run failing on its next cron tick. It only reports.
+func (s *ExportService) WarnRefusedDestinations(ctx context.Context) {
+	exports, err := s.List(ctx)
+	if err != nil {
+		return
+	}
+	for _, e := range exports {
+		var dest S3Destination
+		if json.Unmarshal([]byte(e.DestinationCfg), &dest) != nil {
+			continue
+		}
+		if err := s.validateDestination(dest); err != nil {
+			s.logger.Warn("scheduled export destination will be refused by the SSRF guard; allow its network or re-point the export",
+				"export", e.ExportID, "endpoint_host", dest.endpointHost())
+		}
+	}
+}
+
+// endpointHost is the destination's host, for logs — never its credentials.
+func (d S3Destination) endpointHost() string {
+	u, err := url.Parse(d.Endpoint)
+	if err != nil {
+		return "?"
+	}
+	return u.Host
 }
 
 func (s *ExportService) List(ctx context.Context) ([]ScheduledExport, error) {
@@ -228,6 +328,12 @@ func (s *ExportService) Create(ctx context.Context, in CreateInput) (ScheduledEx
 	// Scoped destination: refuse a malformed/incomplete target at CREATE time
 	// (O14) - it used to surface only at the first scheduled run.
 	if err := in.Destination.validate(); err != nil {
+		return ScheduledExport{}, err
+	}
+	// ... and one the SSRF guard would only ever block (security audit
+	// 2026-12, O-4): refuse it here, in the form, with the setting to reach
+	// for.
+	if err := s.validateDestination(in.Destination); err != nil {
 		return ScheduledExport{}, err
 	}
 	// Encrypt the S3/R2 secret key at rest. Fail closed rather than persist it
@@ -608,6 +714,11 @@ func (s *ExportService) executeAndUpload(ctx context.Context, e ExportRun) (int6
 	if err := dest.validate(); err != nil {
 		return 0, 0, "", err
 	}
+	// Before any work or credential is spent on it: a frozen destination
+	// can predate the guard, or outlive an allowlist that covered it.
+	if err := s.validateDestination(dest); err != nil {
+		return 0, 0, "", err
+	}
 	if dest.AccessKeyID == "" || dest.SecretAccessKey == "" {
 		return 0, 0, "", fmt.Errorf("destination requires static access_key_id and secret_access_key")
 	}
@@ -694,7 +805,7 @@ func (s *ExportService) executeAndUpload(ctx context.Context, e ExportRun) (int6
 
 	cfg := aws.Config{
 		Region:      dest.Region,
-		HTTPClient:  exportHTTPClient,
+		HTTPClient:  s.httpClient,
 		Credentials: credentials.NewStaticCredentialsProvider(dest.AccessKeyID, dest.SecretAccessKey, ""),
 		// One attempt per drain-level try: the run ledger owns retry policy
 		// (visible backoff, budget, dead letters). The SDK's silent internal

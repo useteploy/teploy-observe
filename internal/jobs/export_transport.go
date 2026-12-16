@@ -4,6 +4,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+
+	"github.com/useteploy/teploy-observe/internal/netsafe"
 )
 
 // Apply to every SDK operation, including implicit CreateSession: provider
@@ -11,7 +13,24 @@ import (
 const maxExportResponseBytes = 1 << 20
 
 var errExportResponseTooLarge = errors.New("export provider response exceeds 1 MiB budget")
-var exportHTTPClient = &http.Client{Transport: boundedExportTransport{base: http.DefaultTransport}}
+
+// exportHTTPClient builds the HTTP client the S3 SDK uses for one
+// allowlist.
+//
+// Security audit 2026-12 (O-4): the transport is the SSRF guard's
+// (netsafe.Transport), so a destination that resolves to loopback, an
+// RFC1918 or tailnet address, or cloud metadata is refused at DIAL time —
+// a scheduled export used http.DefaultTransport, which PUT an
+// admin-shaped body to any container on the instance's network and
+// reflected the error. The response budget sits on top of the guarded
+// transport, and the guard's redirect policy is kept: with the default
+// policy a redirect would be followed to an unchecked address.
+func exportHTTPClient(allow netsafe.Allow) *http.Client {
+	return &http.Client{
+		Transport:     boundedExportTransport{base: netsafe.Transport(allow)},
+		CheckRedirect: netsafe.CheckRedirect,
+	}
+}
 
 type boundedExportTransport struct{ base http.RoundTripper }
 
