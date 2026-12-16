@@ -62,18 +62,43 @@ strict-origin-when-cross-origin`, `Content-Security-Policy: frame-ancestors
 'none'`, and strips `Server`. The last three use Caddy's `?` default-only
 form so they never override stricter values the application sets itself.
 
-Not set: a full `script-src`/`style-src` CSP. It has not been validated against
-the embedded UI. The direct `127.0.0.1:3000` binding bypasses Caddy and gets
-none of these headers.
+Because the application now sets its own `Content-Security-Policy` (below),
+Caddy's `?` default `frame-ancestors 'none'` no longer applies; the
+application's `frame-ancestors 'self'` matches the `X-Frame-Options:
+SAMEORIGIN` it already sent. The direct `127.0.0.1:3000` binding bypasses
+Caddy and gets only the headers the Go server sets.
 
-What the Go server sets itself (no global middleware does this): the shared
-dashboard page (`Referrer-Policy: no-referrer`, `X-Content-Type-Options:
-nosniff`, `Cache-Control: private, no-store`, in `cmd/observe/main.go`),
-replay asset responses (`X-Content-Type-Options: nosniff`, `Content-Security-Policy:
-default-src 'none'; sandbox`, in `internal/replays/assets.go`), and
-`Referrer-Policy: no-referrer` for stream-ticket requests and the OIDC flow.
-All other responses carry no security headers from the application, so a
-deployment without the Caddy profile (or an equivalent proxy) has none.
+What the Go server sets itself, on every response unless the handler sets its
+own (`securityHeadersMiddleware` in `cmd/observe/main.go`):
+`X-Content-Type-Options: nosniff`, `Referrer-Policy:
+strict-origin-when-cross-origin`, `X-Frame-Options: SAMEORIGIN`,
+`Strict-Transport-Security` when `OBSERVE_PUBLIC_URL` is https, and a
+`Content-Security-Policy` (`cmd/observe/content_security_policy.go`):
+
+- Dashboard pages, share pages and their assets: `default-src 'self'`,
+  `script-src 'self'` plus the SHA-256 of the inline theme script (computed
+  from the embedded `index.html` at startup, so a UI rebuild cannot leave a
+  stale hash), `style-src 'self' 'unsafe-inline'` and Google Fonts (the
+  dashboard stylesheet imports Inter), `connect-src 'self'`, `img-src 'self'
+  data: blob:`, `frame-src`/`worker-src 'self' blob:`, `object-src 'none'`,
+  `base-uri 'self'`, `form-action 'self'`, `frame-ancestors 'self'`. No
+  `'unsafe-inline'` or `'unsafe-eval'` for scripts: injected markup cannot run
+  script and read the session token the dashboard keeps in localStorage.
+- `/api/`, `/v1/`, `/t/` and `/l/` (the JSON API and Swagger UI, OTLP, the
+  tracker scripts and pixel, link redirects): only `frame-ancestors 'self';
+  object-src 'none'; base-uri 'self'; form-action 'self'`. A policy on a
+  script or JSON response does not apply to the page that loads it, so the
+  tracker and browser ingest keep working on third-party sites.
+- `OBSERVE_CSP_REPORT_ONLY=true` enforces only those safe directives and sends
+  the dashboard policy as `Content-Security-Policy-Report-Only` (violations
+  are logged in the browser console; there is no report endpoint). Use it to
+  keep a working dashboard while diagnosing a page the policy refuses.
+
+Handler-specific policies replace these defaults: the shared dashboard page
+(`Referrer-Policy: no-referrer`, `Cache-Control: private, no-store`), replay
+asset responses (`Content-Security-Policy: default-src 'none'; sandbox`, in
+`internal/replays/assets.go`), and `Referrer-Policy: no-referrer` for
+stream-ticket requests and the OIDC flow.
 
 ## Trusted proxies
 

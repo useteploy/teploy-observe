@@ -6182,6 +6182,7 @@ func writeJSONError(w http.ResponseWriter, status int, message string) {
 // layer and it set nothing). Set-if-absent: handler-specific policies
 // (the share pages' R30 cache/referrer set, the replay CSP) win.
 func securityHeadersMiddleware(hsts bool) neutron.Middleware {
+	cspReportOnly := cspReportOnlyFromEnv()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h := w.Header()
@@ -6196,6 +6197,18 @@ func securityHeadersMiddleware(hsts bool) neutron.Middleware {
 			}
 			if hsts && h.Get("Strict-Transport-Security") == "" {
 				h.Set("Strict-Transport-Security", "max-age=31536000")
+			}
+			// Content-Security-Policy (security audit 2026-12, D-4): the
+			// dashboard policy on the SPA, the always-safe directives on the
+			// API and the third-party surfaces - see
+			// content_security_policy.go. A handler that sets its own policy
+			// (the replay asset proxy) replaces this one.
+			enforced, reportOnly := contentSecurityPolicies(r.URL.Path, cspReportOnly)
+			if h.Get("Content-Security-Policy") == "" {
+				h.Set("Content-Security-Policy", enforced)
+			}
+			if reportOnly != "" && h.Get("Content-Security-Policy-Report-Only") == "" {
+				h.Set("Content-Security-Policy-Report-Only", reportOnly)
 			}
 			next.ServeHTTP(w, r)
 		})
