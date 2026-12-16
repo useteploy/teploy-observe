@@ -171,3 +171,42 @@ func TestGlobalFailureBudgetShedsUnknownKeysOnly(t *testing.T) {
 		t.Fatalf("stats: %+v", g.Stats())
 	}
 }
+
+// Review of the 2026-12 fixes, item 1: a revoked key repeated from one
+// address (cached pages behind a shared NAT) must not lock that address's
+// valid keys out. Negative-cache hits are not counted, and a known-good key
+// skips the IP block even when the address is over its failure budget.
+func TestStaleKeyFromSharedAddressDoesNotBlockValidKeys(t *testing.T) {
+	in := &fakeInner{good: map[string]auth.ValidatedKey{"site-a": {SiteID: "a"}, "site-b": {SiteID: "b"}}}
+	now := time.Unix(9000, 0)
+	g := New(in, Config{FailuresPerMinute: 5, GlobalFailuresPerSecond: -1, Now: func() time.Time { return now }})
+	const nat = "203.0.113.7"
+
+	if _, err := g.Validate(context.Background(), "site-a", nat); err != nil {
+		t.Fatalf("warm-up: %v", err)
+	}
+	// The same revoked key a thousand times: one store failure, the rest
+	// negative-cache hits, none of which count.
+	for i := 0; i < 1000; i++ {
+		if _, err := g.Validate(context.Background(), "revoked", nat); errors.Is(err, ErrTooManyAttempts) {
+			t.Fatalf("repeat %d of one stale key tripped the IP block", i)
+		}
+	}
+	if _, err := g.Validate(context.Background(), "site-b", nat); err != nil {
+		t.Fatalf("unseen valid key from the NAT: %v", err)
+	}
+
+	// Now really exhaust the address with distinct junk keys: unknown keys
+	// are blocked, keys that validated recently still pass.
+	for i := 0; i < 10; i++ {
+		_, _ = g.Validate(context.Background(), fmt.Sprintf("junk-%d", i), nat)
+	}
+	if _, err := g.Validate(context.Background(), "never-seen", nat); !errors.Is(err, ErrTooManyAttempts) {
+		t.Fatalf("junk flood did not block unknown keys: %v", err)
+	}
+	for _, k := range []string{"site-a", "site-b"} {
+		if v, err := g.Validate(context.Background(), k, nat); err != nil || v.SiteID == "" {
+			t.Fatalf("known-good %s refused by the IP block: %v", k, err)
+		}
+	}
+}

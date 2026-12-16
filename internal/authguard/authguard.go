@@ -15,8 +15,12 @@
 //     same bad key costs one lookup per TTL. The cache is bounded.
 //   - ErrAuthUnavailable (store outage) is neither cached nor counted: a
 //     backend outage must not lock out good keys.
-//   - Failures are counted per client IP in one-minute windows; past the
-//     budget the IP is refused with ErrTooManyAttempts WITHOUT a lookup.
+//   - Store failures are counted per client IP in one-minute windows; past
+//     the budget the IP is refused with ErrTooManyAttempts WITHOUT a lookup
+//     for any key that has not validated recently. Negative-cache hits are
+//     not counted, and a known-good key is never refused by the IP block, so
+//     a stale key repeated from a shared address cannot lock out that
+//     address's valid keys.
 //   - Failures are also counted instance-wide in one-second windows. Past
 //     that budget (a random-key flood spread over many addresses) only keys
 //     that validated recently are still looked up; any other key is refused
@@ -160,21 +164,29 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 	kh := sha256.Sum256([]byte(key))
 
 	g.mu.Lock()
-	if g.ipBlockedLocked(clientIP, now) {
+	// A key that validated recently is exempt from the per-IP block and the
+	// global budget: both exist to stop guessing, and a known-good key is not
+	// a guess. Without this, one address sending a stale or revoked key (a
+	// cached page behind a shared NAT) blocked every valid key from that
+	// address. The key is still checked against the store below.
+	known := g.knownGoodLocked(kh, now)
+	if !known && g.ipBlockedLocked(clientIP, now) {
 		g.stats.IPBlocked++
 		g.mu.Unlock()
 		return auth.ValidatedKey{}, ErrTooManyAttempts
 	}
 	if e, ok := g.neg[kh]; ok {
 		if now.Before(e.expires) {
+			// Not counted toward the IP budget: a cached refusal costs no
+			// lookup, and counting it turned a repeated stale key into a
+			// lockout of the address.
 			g.stats.NegativeHits++
-			g.recordFailLocked(clientIP, now)
 			g.mu.Unlock()
 			return auth.ValidatedKey{}, e.err
 		}
 		delete(g.neg, kh)
 	}
-	if g.globalSheddingLocked(now) && !g.knownGoodLocked(kh, now) {
+	if !known && g.globalSheddingLocked(now) {
 		g.stats.GlobalShed++
 		g.mu.Unlock()
 		return auth.ValidatedKey{}, ErrTooManyAttempts
@@ -198,8 +210,11 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 	}
 	g.neg[kh] = negEntry{err: err, expires: now.Add(g.cfg.NegativeTTL)}
 	delete(g.good, kh)
-	g.recordFailLocked(clientIP, now)
-	g.recordGlobalFailLocked(now)
+	if !known {
+		// A known key that now fails was revoked, not guessed.
+		g.recordFailLocked(clientIP, now)
+		g.recordGlobalFailLocked(now)
+	}
 	g.mu.Unlock()
 	return auth.ValidatedKey{}, err
 }
