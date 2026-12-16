@@ -68,6 +68,21 @@ instance resolve within the lookup budget until the next one-minute index
 refresh, and api_keys rewritten by a backup restore join the key index at
 the next 30-second refresh.
 
+Second review round, same branch, each with a regression test: known keys
+get their own pre-auth bucket per (key, /64) sized to the largest site cap
+and clamped to a quarter of the global bucket, so a known key cannot drain
+the instance-wide budget for everyone else (1); a sign-in attempt is checked
+and charged in one critical section before bcrypt, and refunded when the
+store is unavailable (2); a signed device cookie (HttpOnly, SameSite=Strict,
+Secure over HTTPS) exempts the account owner's browser from the per-account
+delay (3); the key-guard failure budget is counted per IPv6 /64 (4); a store
+error during a slug lookup answers 503 with Retry-After, only a real miss
+404s (5); the link index is replaced on reload, so a restore removes links,
+and the restore guide says to restart the server (6). Documented, not
+changed: a header-less same-host TCP relay counts as a local /healthz caller
+(7). Still not changed: the known-key bucket size is read from the site caps
+at boot, so a site cap raised at runtime takes effect for it on restart.
+
 Open, outside this repository's code: O-8 (Nucleus on a shared network with
 the insecure-mode flags set: deploy config), D-3 (bootstrap credentials in
 deploy files and container env), X-2 (dashboard sharing a host with other
