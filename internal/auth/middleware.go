@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -305,8 +306,14 @@ func APIKeyAuthMiddleware(keys KeyValidator) neutron.Middleware {
 				return
 			}
 			// R07 (round 4): capability check — a publish-only key is a CI
-			// credential, not an ingest credential.
-			if !HasScope(validated.Scopes, ScopeTelemetry) {
+			// credential, not an ingest credential. Security audit 2026-12
+			// (O-6): a browser key (the one embedded in public pages) reaches
+			// only the browser SDK routes.
+			if !IngestScopeAllows(validated.Scopes, r.Method, cleanRequestPath(r)) {
+				if HasScope(validated.Scopes, ScopeBrowser) {
+					neutron.WriteError(w, r, neutron.ErrForbidden("browser api key cannot call this route; use a server (telemetry) key"))
+					return
+				}
 				neutron.WriteError(w, r, neutron.ErrForbidden("api key lacks the telemetry capability"))
 				return
 			}
@@ -315,6 +322,15 @@ func APIKeyAuthMiddleware(keys KeyValidator) neutron.Middleware {
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
 	}
+}
+
+// cleanRequestPath is the request path as the mux routes it.
+func cleanRequestPath(r *http.Request) string {
+	p := r.URL.Path
+	if p == "" {
+		return "/"
+	}
+	return path.Clean(p)
 }
 
 // KeyValidator checks a telemetry API key (*AuthService, *authguard.Guard).

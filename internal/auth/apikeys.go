@@ -20,22 +20,71 @@ import (
 // publication power.
 const (
 	// ScopeTelemetry covers every keyed ingest route (events, errors, logs,
-	// traces, metrics, OTLP).
+	// traces, metrics, OTLP, historical import, infra reports). It is the
+	// SERVER capability: a key that carries it must stay off public pages,
+	// because anyone holding it can write to all of those routes.
 	ScopeTelemetry = "telemetry"
 	// ScopePublish covers source-map upload and its retention trigger, the
 	// CI-only capability. Never implied by telemetry.
 	ScopePublish = "publish"
+	// ScopeBrowser is the capability for a key embedded in public pages
+	// (security audit 2026-12, O-6). Anyone can copy such a key out of a
+	// page, so it reaches only the routes a browser SDK uses - see
+	// BrowserKeyAllowed - and never historical import, infra reports, LLM
+	// records, log batches, OTLP or flag configuration. A key with
+	// "telemetry" is a server key and keeps every ingest route.
+	ScopeBrowser = "browser"
 )
 
 // validScopes is the closed capability set.
 var validScopes = map[string]bool{
 	ScopeTelemetry: true,
 	ScopePublish:   true,
+	ScopeBrowser:   true,
+}
+
+// browserKeyRoutes is the default-deny set of "METHOD path" pairs a
+// browser-only key may call on the keyed ingest middleware. A new ingest
+// route is server-only until it is added here on purpose.
+//
+// These are the writes the in-repo browser SDKs make: the tracker snippet
+// and the browser SDK (events/batch, errors, a single log entry, replays) and
+// the experiment exposure/conversion endpoints the SDK support routes are
+// rated for. Flag DECISIONS stay reachable through POST /api/v1/flags/evaluate
+// (keyless by design); the targeting rules behind GET /api/v1/flags/config
+// need a server key.
+var browserKeyRoutes = map[string]bool{
+	"POST /api/v1/events":              true,
+	"POST /api/v1/events/batch":        true,
+	"POST /api/v1/errors":              true,
+	"POST /api/v1/logs":                true,
+	"POST /api/v1/replays":             true,
+	"POST /api/v1/experiments/expose":  true,
+	"POST /api/v1/experiments/convert": true,
+}
+
+// BrowserKeyAllowed reports whether a browser-only key may call method on
+// the (already cleaned) path.
+func BrowserKeyAllowed(method, cleanPath string) bool {
+	return browserKeyRoutes[method+" "+cleanPath]
+}
+
+// IngestScopeAllows reports whether a key with the stored scopes may write
+// telemetry through method+cleanPath: a telemetry (server) key anywhere,
+// a browser key only on BrowserKeyAllowed routes.
+func IngestScopeAllows(stored, method, cleanPath string) bool {
+	if HasScope(stored, ScopeTelemetry) {
+		return true
+	}
+	return HasScope(stored, ScopeBrowser) && BrowserKeyAllowed(method, cleanPath)
 }
 
 // NormalizeScopes validates and canonicalizes a requested capability list.
 // An empty list is the telemetry-only default; unknown capabilities are
-// rejected (a typo must not mint a key that does nothing it claims).
+// rejected (a typo must not mint a key that does nothing it claims), and so
+// is a browser key that also carries another capability: the key is public,
+// so "publish" would let any visitor upload source maps and "telemetry" is
+// the server power the browser scope exists to withhold.
 func NormalizeScopes(requested []string) ([]string, error) {
 	if len(requested) == 0 {
 		return []string{ScopeTelemetry}, nil
@@ -44,14 +93,27 @@ func NormalizeScopes(requested []string) ([]string, error) {
 	out := make([]string, 0, len(requested))
 	for _, s := range requested {
 		if !validScopes[s] {
-			return nil, fmt.Errorf("auth: unknown key scope %q (valid: telemetry, publish)", s)
+			return nil, fmt.Errorf("auth: unknown key scope %q (valid: telemetry, browser, publish)", s)
 		}
 		if !seen[s] {
 			seen[s] = true
 			out = append(out, s)
 		}
 	}
+	if seen[ScopeBrowser] && len(out) > 1 {
+		return nil, fmt.Errorf("auth: scope %q must be the only scope of a browser key; mint a separate server key for %q", ScopeBrowser, strings.Join(without(out, ScopeBrowser), ","))
+	}
 	return out, nil
+}
+
+func without(scopes []string, drop string) []string {
+	out := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if s != drop {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // HasScope reports whether a stored scopes value (comma-separated) carries

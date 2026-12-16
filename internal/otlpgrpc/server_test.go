@@ -124,6 +124,9 @@ func newHarness(t *testing.T, mutate func(*Config)) *harness {
 		keys: &fakeKeys{keys: map[string]auth.ValidatedKey{
 			"obs_good":    {SiteID: "site-a", Scopes: "telemetry"},
 			"obs_publish": {SiteID: "site-a", Scopes: "publish"},
+			// Security audit 2026-12 (O-6): the key embedded in public pages is
+			// a browser key; OTLP is a server-only route.
+			"obs_browser": {SiteID: "site-a", Scopes: "browser"},
 		}},
 	}
 	h.limiter.allow.Store(true)
@@ -259,6 +262,7 @@ func TestAuthFailures(t *testing.T) {
 		{"invalid", withKey("obs_nope"), codes.Unauthenticated},
 		{"non-bearer scheme", metadata.AppendToOutgoingContext(context.Background(), "authorization", "Basic obs_good"), codes.Unauthenticated},
 		{"wrong scope", withKey("obs_publish"), codes.PermissionDenied},
+		{"browser key on OTLP", withKey("obs_browser"), codes.PermissionDenied},
 	}
 	for _, c := range cases {
 		if _, err := tr.Export(c.ctx, &tracepb.ExportTraceServiceRequest{}); code(err) != c.want {
