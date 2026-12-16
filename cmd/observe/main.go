@@ -883,9 +883,10 @@ func main() {
 	loginLimiter := ingest.NewRateLimiter(10, time.Minute, 10)
 	loginDevices := newLoginDeviceCookies(cfg.JWTSecret, strings.HasPrefix(cfg.PublicURL, "https://"))
 	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware, loginDevices.Middleware)
-	// Plus a per-account failure budget (10 per 15 min) that no choice of
-	// client IP can reset (security audit 2026-12, O-7); a browser holding
-	// a device cookie for the account is exempt from it (login_device.go).
+	// Plus a per-account progressive delay (5 free failures, then 1 s,
+	// 2 s, 4 s ... up to 15 min) that no choice of client IP can reset
+	// (security audit 2026-12, O-7); a browser holding a device cookie for
+	// the account is exempt from it (login_device.go).
 	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(5, 15*time.Minute), loginDevices),
 		neutron.WithTags("auth"),
 		neutron.WithSummary("Login and receive JWT token"),
