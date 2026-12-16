@@ -882,7 +882,7 @@ func main() {
 	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware)
 	// Plus a per-account failure budget (10 per 15 min) that no choice of
 	// client IP can reset (security audit 2026-12, O-7).
-	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(10, 15*time.Minute)),
+	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(5, 15*time.Minute)),
 		neutron.WithTags("auth"),
 		neutron.WithSummary("Login and receive JWT token"),
 	)
@@ -2498,16 +2498,27 @@ type loginResponse struct {
 	Token string `json:"token"`
 }
 
-func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service, accounts *accountLoginLimiter) neutron.HandlerFunc[loginInput, loginResponse] {
+// passwordLoginer is what loginHandler needs from *auth.AuthService (an
+// interface so the handler can be tested without a store).
+type passwordLoginer interface {
+	Login(ctx context.Context, username, password string) (string, error)
+}
+
+func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *accountLoginLimiter) neutron.HandlerFunc[loginInput, loginResponse] {
 	return func(ctx context.Context, input loginInput) (loginResponse, error) {
 		if input.Username == "" || input.Password == "" {
 			return loginResponse{}, neutron.ErrBadRequest("username and password required")
 		}
-		if accounts != nil && accounts.Locked(input.Username) {
-			return loginResponse{}, neutron.ErrRateLimited("too many failed sign-in attempts for this account; try again later")
+		if accounts != nil {
+			if wait := accounts.RetryAfter(input.Username); wait > 0 {
+				return loginResponse{}, neutron.ErrRateLimited(fmt.Sprintf("too many failed sign-in attempts for this account; try again in %d s", int(wait.Seconds()+0.999)))
+			}
 		}
 		token, err := authSvc.Login(ctx, input.Username, input.Password)
-		if accounts != nil {
+		// A store outage is not a wrong password: it must not count toward
+		// the account's delay, and the caller is told to retry.
+		unavailable := errors.Is(err, auth.ErrAuthUnavailable)
+		if accounts != nil && !unavailable {
 			if err != nil {
 				accounts.Failed(input.Username)
 			} else {
@@ -2537,6 +2548,9 @@ func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service, accounts *
 			UserAgent: ua,
 		}); aer != nil {
 			slog.Warn("login audit write failed", "action", "auth.login", "err", aer)
+		}
+		if unavailable {
+			return loginResponse{}, neutron.ErrServiceUnavailable("sign-in is temporarily unavailable; try again shortly")
 		}
 		if err != nil {
 			return loginResponse{}, neutron.ErrUnauthorized("invalid credentials")

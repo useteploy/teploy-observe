@@ -277,6 +277,11 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (str
 		// user doesn't exist, so the response time doesn't leak username
 		// existence.
 		checkPassword(password, missHash())
+		if err != nil {
+			// The store could not answer: not a wrong password, so the
+			// caller must not count it against the account.
+			return "", fmt.Errorf("%w: %w", ErrAuthUnavailable, err)
+		}
 		return "", fmt.Errorf("auth: invalid credentials")
 	}
 
