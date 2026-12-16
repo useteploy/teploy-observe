@@ -63,12 +63,14 @@ func (l *accountLoginLimiter) delayAfter(fails int) time.Duration {
 }
 
 // RetryAfter reports how long username must wait before its next password
-// attempt; 0 means it may try now.
+// attempt; 0 means it may try now. Informational: Begin is the gate.
 func (l *accountLoginLimiter) RetryAfter(username string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.now()
-	e := l.entries[accountKey(username)]
+	return l.waitLocked(l.entries[accountKey(username)], l.now())
+}
+
+func (l *accountLoginLimiter) waitLocked(e *accountFailures, now time.Time) time.Duration {
 	if e == nil || now.Sub(e.last) >= l.window {
 		return 0
 	}
@@ -78,13 +80,31 @@ func (l *accountLoginLimiter) RetryAfter(username string) time.Duration {
 	return 0
 }
 
-// Failed records a failed attempt (wrong credentials) for username.
-func (l *accountLoginLimiter) Failed(username string) {
+// loginCharge is an attempt charged by Begin, for Refund.
+type loginCharge struct {
+	key       string
+	prevFails int
+	prevLast  time.Time
+	fails     int // the count this charge produced
+}
+
+// Begin is the gate for a password attempt. If username must still wait,
+// it returns the wait and charges nothing. Otherwise it charges the attempt
+// as a failure - in the same critical section, BEFORE the password is
+// checked - so concurrent attempts see it at once: when a delay expires,
+// exactly one of them goes through (review of the 2026-12 fixes, round 2,
+// item 2). A successful sign-in then clears the count (Succeeded); an
+// attempt that failed for a reason other than the credentials is handed
+// back with Refund.
+func (l *accountLoginLimiter) Begin(username string) (time.Duration, loginCharge) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	k := accountKey(username)
 	e := l.entries[k]
+	if wait := l.waitLocked(e, now); wait > 0 {
+		return wait, loginCharge{}
+	}
 	if e == nil || now.Sub(e.last) >= l.window {
 		if e == nil && len(l.entries) >= l.maxTracked {
 			for key, v := range l.entries {
@@ -102,8 +122,47 @@ func (l *accountLoginLimiter) Failed(username string) {
 		e = &accountFailures{}
 		l.entries[k] = e
 	}
+	c := loginCharge{key: k, prevFails: e.fails, prevLast: e.last}
 	e.fails++
 	e.last = now
+	c.fails = e.fails
+	return 0, c
+}
+
+// Refund hands back a charge whose attempt failed for a reason other than
+// the credentials (the store was unavailable). If nothing was charged since,
+// the previous state is restored exactly; otherwise one failure is removed.
+func (l *accountLoginLimiter) Refund(c loginCharge) {
+	if c.key == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e := l.entries[c.key]
+	if e == nil {
+		return
+	}
+	if e.fails == c.fails {
+		e.fails, e.last = c.prevFails, c.prevLast
+	} else if e.fails > 0 {
+		e.fails--
+	}
+	if e.fails == 0 {
+		delete(l.entries, c.key)
+	}
+}
+
+// Failed records a failed attempt for username outside Begin (tests and
+// callers that check credentials some other way).
+func (l *accountLoginLimiter) Failed(username string) {
+	if wait, _ := l.Begin(username); wait > 0 {
+		l.mu.Lock()
+		if e := l.entries[accountKey(username)]; e != nil {
+			e.fails++
+			e.last = l.now()
+		}
+		l.mu.Unlock()
+	}
 }
 
 // Succeeded clears username's failures.

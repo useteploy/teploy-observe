@@ -2521,19 +2521,24 @@ func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *acc
 		if input.Username == "" || input.Password == "" {
 			return loginResponse{}, neutron.ErrBadRequest("username and password required")
 		}
+		// Check and charge in one step, before bcrypt (see Begin): when the
+		// account's delay expires only one concurrent attempt goes through.
+		var charge loginCharge
 		if accounts != nil {
-			if wait := accounts.RetryAfter(input.Username); wait > 0 {
+			var wait time.Duration
+			if wait, charge = accounts.Begin(input.Username); wait > 0 {
 				return loginResponse{}, neutron.ErrRateLimited(fmt.Sprintf("too many failed sign-in attempts for this account; try again in %d s", int(wait.Seconds()+0.999)))
 			}
 		}
 		token, err := authSvc.Login(ctx, input.Username, input.Password)
-		// A store outage is not a wrong password: it must not count toward
-		// the account's delay, and the caller is told to retry.
+		// A store outage is not a wrong password: the charge is handed back
+		// and the caller is told to retry.
 		unavailable := errors.Is(err, auth.ErrAuthUnavailable)
-		if accounts != nil && !unavailable {
-			if err != nil {
-				accounts.Failed(input.Username)
-			} else {
+		if accounts != nil {
+			switch {
+			case unavailable:
+				accounts.Refund(charge)
+			case err == nil:
 				accounts.Succeeded(input.Username)
 			}
 		}
