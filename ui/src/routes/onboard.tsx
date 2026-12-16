@@ -5,6 +5,7 @@ import { analyticsApi } from "../api/analytics.js";
 import { copyToClipboard } from "../lib/clipboard.js";
 import { captureState, trackerSnippet } from "../lib/onboardCapture.js";
 import type { CaptureState } from "../lib/onboardCapture.js";
+import { KEY_SCOPES } from "../lib/apiKeyScopes.js";
 import "../styles/onboard.css";
 
 export const config = { mode: "app" };
@@ -23,7 +24,17 @@ export default function OnboardPage() {
   const [newName, setNewName] = useState("");
   const [newDomain, setNewDomain] = useState("");
   const [creating, setCreating] = useState(false);
+  // apiKey is the BROWSER key of the snippet: it is pasted into public
+  // pages, so the server lets it send page telemetry only (events, errors,
+  // single log entries, replays). It is never handed to a backend.
   const [apiKey, setApiKey] = useState<string>("");
+  // serverKey is the backend credential, minted separately on request. It
+  // reaches every ingest route, so it is deliberately not the snippet's key.
+  // serverKeySiteId ties a shown server key to the site it was minted for:
+  // switching sites hides it (a key for another site is the wrong key).
+  const [serverKey, setServerKey] = useState<string>("");
+  const [serverKeySiteId, setServerKeySiteId] = useState<string>("");
+  const [serverKeyLoading, setServerKeyLoading] = useState(false);
   // Which site the shown key belongs to — switching sites invalidates the
   // snippet's key, so a fresh one is minted rather than showing a mismatch.
   const [keySiteId, setKeySiteId] = useState<string>("");
@@ -101,12 +112,26 @@ export default function OnboardPage() {
   const generateKey = async () => {
     setKeyLoading(true);
     try {
-      const r = await settingsApi.createAPIKey(siteId);
+      const r = await settingsApi.createAPIKey(siteId, { label: "browser", scopes: [...KEY_SCOPES.browser] });
       setApiKey(r.key);
       setKeySiteId(siteId);
     } catch (err) { console.error("create key failed", err); }
     finally { setKeyLoading(false); }
   };
+
+  const generateServerKey = async () => {
+    setServerKeyLoading(true);
+    try {
+      const r = await settingsApi.createAPIKey(siteId, { label: "server", scopes: [...KEY_SCOPES.server] });
+      setServerKey(r.key);
+      setServerKeySiteId(siteId);
+    } catch (err) { console.error("create server key failed", err); }
+    finally { setServerKeyLoading(false); }
+  };
+
+  // Entering step 2 with no key shown for the chosen site mints one
+  // automatically: the snippet is useless without it (ingest rejects
+  // keyless batches on any instance with keys provisioned).
 
   // Entering step 2 with no key shown for the chosen site mints one
   // automatically: the snippet is useless without it (ingest rejects
@@ -219,8 +244,8 @@ export default function OnboardPage() {
             <p class="onboard-help">
               Paste this snippet into your HTML, ideally just before <code>&lt;/head&gt;</code>.
               It captures pageviews, outbound clicks, and session info. ~2 KB gzipped.
-              The <code>data-api-key</code> is this site's ingest key — the snippet
-              does not work without it.
+              The <code>data-api-key</code> is this site's <strong>browser key</strong> — public by
+              design, it can only send page telemetry (events, errors, replays).
             </p>
 
             <div class="onboard-snippet-wrap">
@@ -233,21 +258,24 @@ export default function OnboardPage() {
             <div class="onboard-api-key">
               <div class="onboard-api-key-head">
                 <strong>Server-side ingest?</strong>
-                <span class="onboard-help-inline">The same API key above authorizes log/error/trace ingestion from backends (send it as the X-API-Key header).</span>
+                <span class="onboard-help-inline">
+                  Backend telemetry (OTLP traces and metrics, log batches, historical import, infra reports, LLM records)
+                  needs a separate <strong>server key</strong>. It reaches every ingest route, so it is never the key in the snippet.
+                </span>
               </div>
-              {apiKey ? (
+              {serverKey && serverKeySiteId === siteId ? (
                 <div class="onboard-api-key-shown">
-                  <code>{apiKey}</code>
-                  <button class="obs-btn obs-btn--sm" onClick={() => copy(apiKey)}>
+                  <code>{serverKey}</code>
+                  <button class="obs-btn obs-btn--sm" onClick={() => copy(serverKey)}>
                     {copied ? "✓ Copied" : "Copy"}
                   </button>
                   <span class="onboard-api-key-warn">
-                    This key will not be shown again — save it now.
+                    Server key — send it as the X-API-Key header from your backend. Keep it out of pages. It will not be shown again.
                   </span>
                 </div>
               ) : (
-                <button class="obs-btn obs-btn--sm" onClick={generateKey} disabled={keyLoading}>
-                  {keyLoading ? "Generating..." : "Generate API key"}
+                <button class="obs-btn obs-btn--sm" onClick={generateServerKey} disabled={serverKeyLoading}>
+                  {serverKeyLoading ? "Generating..." : "Generate server key"}
                 </button>
               )}
             </div>

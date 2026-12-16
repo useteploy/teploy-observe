@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from "preact/hooks";
-import { readAIConfig } from "../lib/aiConfig.js";
+import { aiConfigSaveBlocker, readAIConfig } from "../lib/aiConfig.js";
+import { KEY_SCOPES, keyKindLabel, keyKindNote } from "../lib/apiKeyScopes.js";
 import { settingsApi } from "../api/settings.js";
 import type { Site, Webhook, User, ShareLink, APIKeyInfo, MCPToken, ServiceToken } from "../api/settings.js";
 import { parseServiceTokenLink, settingsTabFromLink } from "../lib/serviceTokenLink.js";
@@ -213,7 +214,10 @@ function SitesSection() {
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [newKey, setNewKey] = useState<{ key: string; siteId: string } | null>(null);
+  // A minted key is shown exactly once. kind is what it may be used for:
+  // "browser" is the public key of the tracker snippet, "server" the
+  // backend credential that reaches every ingest route.
+  const [newKey, setNewKey] = useState<{ key: string; siteId: string; kind: "browser" | "server" } | null>(null);
   const [publicUrl, setPublicUrl] = useState("");
   const [formName, setFormName] = useState("");
   const [formDomain, setFormDomain] = useState("");
@@ -260,10 +264,17 @@ function SitesSection() {
     finally { setDeleteLoading(false); }
   };
 
-  const handleGenerateKey = async (siteId: string) => {
+  // The tracker key is a BROWSER key on purpose: it is pasted into public
+  // pages, so it can only send page telemetry. Backend ingest (OTLP, log
+  // batches, historical import, infra reports, LLM records) takes the
+  // separate server key, which must never ride in a snippet.
+  const handleGenerateKey = async (siteId: string, kind: "browser" | "server") => {
     try {
-      const result = await settingsApi.createAPIKey(siteId);
-      setNewKey({ key: result.key, siteId });
+      const result = await settingsApi.createAPIKey(siteId, {
+        label: kind === "browser" ? "browser" : "server",
+        scopes: [...KEY_SCOPES[kind]],
+      });
+      setNewKey({ key: result.key, siteId, kind });
     } catch (err) { console.error("Failed to generate API key:", err); }
   };
 
@@ -294,7 +305,10 @@ function SitesSection() {
                   {s.managed_by ? ` · managed by ${s.managed_by}` : ""}
                 </span>
                 <button class="obs-btn obs-btn--sm" onClick={() => copyToClipboard(s.site_id)}>Copy ID</button>
-                <button class="obs-btn obs-btn--sm" onClick={() => handleGenerateKey(s.site_id)}>API Key</button>
+                <button class="obs-btn obs-btn--sm" title="Public key for the tracker snippet: page telemetry only"
+                  onClick={() => handleGenerateKey(s.site_id, "browser")}>Tracker Key</button>
+                <button class="obs-btn obs-btn--sm" title="Backend credential: every ingest route. Keep it off public pages."
+                  onClick={() => handleGenerateKey(s.site_id, "server")}>Server Key</button>
                 <button class="obs-btn obs-btn--sm" onClick={() => handleShowShareLinks(s.site_id)}>Share</button>
                 <button class="obs-btn obs-btn--sm obs-btn--danger" onClick={() => setDeletingSiteId(s.site_id)}>Delete</button>
                 <span class="settings-row-date">{formatDate(s.created_at)}</span>
@@ -313,21 +327,30 @@ function SitesSection() {
             <span class="settings-key-value">{newKey.key}</span>
             <button class="obs-btn obs-btn--sm" onClick={() => copyToClipboard(newKey.key)}>Copy</button>
           </div>
-          <div class="settings-key-note">Save this key now. It will not be shown again.</div>
-          {/* A key on its own is not enough to install the tracker — it also
-              needs the site id and the right attribute names. Ship the whole
-              snippet so nobody has to reconstruct it. */}
-          <div class="settings-key-display" style={{ marginTop: "8px", alignItems: "flex-start" }}>
-            <pre class="settings-key-value" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>
-              {trackerSnippet(publicUrl, newKey.siteId, newKey.key)}
-            </pre>
-            <button
-              class="obs-btn obs-btn--sm"
-              onClick={() => copyToClipboard(trackerSnippet(publicUrl, newKey.siteId, newKey.key))}
-            >
-              Copy Snippet
-            </button>
+          <div class="settings-key-note">
+            <strong>{keyKindLabel(KEY_SCOPES[newKey.kind])}</strong> — save this key now. It will not be shown again.
           </div>
+          <div class="settings-key-note">{keyKindNote(KEY_SCOPES[newKey.kind])}</div>
+          {newKey.kind === "browser" ? (
+            /* A key on its own is not enough to install the tracker — it also
+               needs the site id and the right attribute names. Ship the whole
+               snippet so nobody has to reconstruct it. */
+            <div class="settings-key-display" style={{ marginTop: "8px", alignItems: "flex-start" }}>
+              <pre class="settings-key-value" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", margin: 0 }}>
+                {trackerSnippet(publicUrl, newKey.siteId, newKey.key)}
+              </pre>
+              <button
+                class="obs-btn obs-btn--sm"
+                onClick={() => copyToClipboard(trackerSnippet(publicUrl, newKey.siteId, newKey.key))}
+              >
+                Copy Snippet
+              </button>
+            </div>
+          ) : (
+            <div class="settings-key-note">
+              Send it as the <code>X-API-Key</code> header from your backend. Do not put it in a page or a snippet.
+            </div>
+          )}
           <div class="settings-key-note">
             Site ID <code>{newKey.siteId}</code> — required by every integration.
           </div>
@@ -773,6 +796,11 @@ function APIKeysSection() {
         <div class="obs-empty-state">No API keys. Generate one from the Sites section above.</div>
       ) : (
         <div class="settings-list">
+          <div class="settings-key-note">
+            A <strong>browser key</strong> is the public key of the tracker snippet: it sends page telemetry only.
+            A <strong>server key</strong> reaches every ingest route — keep it on your backend. Keys made before
+            this distinction existed are server keys; rotate any that sit in a page for a browser key.
+          </div>
           {keys.map(k => (
             <div key={k.key_id} class="settings-row">
               <StatusBadge status={k.revoked ? "disabled" : "enabled"} size="sm" />
@@ -780,6 +808,9 @@ function APIKeysSection() {
               <span class="settings-row-value" style={{ fontFamily: "var(--obs-font-mono, 'SF Mono', monospace)", fontSize: "11px" }}>
                 {k.key_id.slice(0, 8)}...{k.created_by ? ` · by ${k.created_by}` : ""}
               </span>
+              {/* Which routes the key unlocks: a browser key is public, a
+                  server key must stay on a backend. */}
+              <span class="settings-key-note" style={{ margin: 0 }} title={keyKindNote(k.scopes)}>{keyKindLabel(k.scopes)}</span>
               <span class="settings-row-date">{k.created_at}</span>
               {!k.revoked && (
                 <button class="obs-btn obs-btn--sm obs-btn--danger" onClick={() => setRevokingId(k.key_id)}>
@@ -1324,6 +1355,10 @@ function PasswordSection() {
 
 function AISection() {
   const [cfg, setCfg] = useState<{ provider: string; endpoint: string; model: string; has_key: boolean; api_key?: string } | null>(null);
+  // The endpoint as last loaded from the server: what the stored key is
+  // bound to. A save that moves it needs the key typed again (the server
+  // enforces this; the form says so before the request).
+  const [stored, setStored] = useState<{ endpoint: string; has_key: boolean }>({ endpoint: "", has_key: false });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -1333,7 +1368,11 @@ function AISection() {
   useEffect(() => {
     mounted.current = true;
     fetch("/api/v1/ai/config", { headers: { Authorization: "Bearer " + localStorage.getItem("obs_token") } })
-      .then(readAIConfig).then(data => { if (mounted.current) setCfg(data); })
+      .then(readAIConfig).then(data => {
+        if (!mounted.current) return;
+        setCfg(data);
+        setStored({ endpoint: data.endpoint, has_key: data.has_key });
+      })
       .catch(e => { if (mounted.current) setMessage("Error: " + e.message); })
       .finally(() => { if (mounted.current) setLoading(false); });
     return () => { mounted.current = false; };
@@ -1341,6 +1380,8 @@ function AISection() {
 
   const save = async () => {
     if (!cfg || pending.current) return;
+    const blocker = aiConfigSaveBlocker(stored, cfg);
+    if (blocker) { setMessage(blocker); return; }
     pending.current = true;
     setSaving(true);
     setMessage(null);
@@ -1353,6 +1394,7 @@ function AISection() {
       const data = await readAIConfig(r);
       if (!mounted.current) return;
       setCfg(data);
+      setStored({ endpoint: data.endpoint, has_key: data.has_key });
       setMessage("Saved");
     } catch (e: any) {
       if (mounted.current) setMessage("Error: " + (e.message || "save failed"));
@@ -1363,12 +1405,18 @@ function AISection() {
   };
 
   if (loading) return <SettingsSkeleton />;
+  const blocker = cfg ? aiConfigSaveBlocker(stored, cfg) : null;
   return (
     <div class="settings-section">
       <h2>AI query assistant</h2>
       <p style={{ color: "var(--obs-text-muted)", fontSize: "13px" }}>
         Provide an OpenAI-compatible endpoint and API key. Observe sends only the
         schema and your question — no stored data leaves the instance.
+      </p>
+      <p class="settings-key-note">
+        The endpoint must be a public address. An LLM on a private network (a local Ollama, an
+        in-network gateway) needs its address allowlisted by the operator in{" "}
+        <code>OBSERVE_AI_ENDPOINT_ALLOW_CIDRS</code>.
       </p>
       <div class="obs-label-grid" style={{ gap: "12px 16px", maxWidth: "640px" }}>
         <label>Provider</label>
@@ -1378,10 +1426,13 @@ function AISection() {
         <label>Model</label>
         <input class="obs-input" disabled={saving || !cfg} value={cfg?.model || ""} onInput={(e) => setCfg({ ...cfg!, model: (e.target as HTMLInputElement).value })} placeholder="gpt-4o-mini" />
         <label>API Key</label>
-        <input class="obs-input" disabled={saving || !cfg} type="password"
-          value={cfg?.api_key || ""}
-          onInput={(e) => setCfg({ ...cfg!, api_key: (e.target as HTMLInputElement).value })}
-          placeholder={cfg?.has_key ? "(stored) leave blank to keep" : "sk-..."} />
+        <div>
+          <input class="obs-input" disabled={saving || !cfg} type="password"
+            value={cfg?.api_key || ""}
+            onInput={(e) => setCfg({ ...cfg!, api_key: (e.target as HTMLInputElement).value })}
+            placeholder={cfg?.has_key ? "(stored) leave blank to keep" : "sk-..."} />
+          {blocker && <div class="settings-key-note" style={{ color: "var(--obs-warning, #f59e0b)" }}>{blocker}</div>}
+        </div>
       </div>
       <div style={{ marginTop: "16px", display: "flex", gap: "12px", alignItems: "center" }}>
         <button class="obs-btn obs-btn--primary" onClick={save} disabled={saving || !cfg}>
@@ -1500,7 +1551,9 @@ function ExportsSection() {
       </div>
       <p style={{ color: "var(--obs-text-muted)", fontSize: "13px" }}>
         Run a SELECT on a schedule, upload the result to S3 / R2 / any
-        S3-compatible target as NDJSON or CSV.
+        S3-compatible target as NDJSON or CSV. Destinations must be public
+        addresses; storage on a private network (a LAN MinIO) is allowlisted by
+        the operator in <code>OBSERVE_EXPORT_ALLOW_CIDRS</code>.
       </p>
       {exports.length === 0 && (
         <div class="obs-empty-state">No scheduled exports yet.</div>
