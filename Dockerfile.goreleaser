@@ -5,11 +5,12 @@
 #
 # Security audit 2026-12 (B-1): alpine:3.21 left scheduled support on
 # 2026-11-01. 3.25 is a supported branch (main and community until
-# 2028-11-01; tini comes from community). Pinned to the multi-arch index
-# digest so every release platform resolves to the same base, and
+# 2028-11-01; tini comes from community). Pinned to the 3.25.1 point
+# release's multi-arch index digest so every release platform resolves to
+# the same base, and
 # `apk upgrade` pulls the branch's security fixes for the base packages the
 # digest predates. Keep in lockstep with the from-source Dockerfile.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # Teploy Dash finds candidate instances by this label (see Dockerfile).
 LABEL dev.teploy.product=observe
 # tini is PID 1: it reaps orphaned healthcheck processes (see Dockerfile).

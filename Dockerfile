@@ -39,12 +39,17 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # Security audit 2026-12 (B-1): alpine:3.21 left scheduled support on
 # 2026-11-01. 3.25 is a supported branch (main and community until
 # 2028-11-01), which matters here because tini comes from community - on
-# 3.24 community stopped receiving fixes when 3.25 was released. The digest
-# is the multi-arch index for the tag, so amd64 and arm64 resolve to the
-# same base. `apk upgrade` then pulls the branch's security fixes for the
+# 3.24 community stopped receiving fixes when 3.25 was released. The tag
+# names the exact point release (3.25.1) and the digest is that tag's
+# multi-arch index, so amd64 and arm64 resolve to the same base and the pair
+# says what it is. (The first pin, 69447917..., was the 3.25.0 index, which
+# the floating 3.25 tag pointed at then.) Docker Hub republishes the index
+# for a point release from time to time with the same platform images; to
+# bump, take the digest of the new point-release tag from the registry and
+# change Dockerfile.goreleaser in the same commit (dockerfile_pin_test.go). `apk upgrade` then pulls the branch's security fixes for the
 # base packages (musl, busybox, zlib) that the pinned digest predates, and
 # the runtime packages re-resolve from 3.25's repos on every build.
-FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # Teploy Dash finds candidate instances by this label, then confirms them with
 # GET /.well-known/teploy.json before doing anything.
 LABEL dev.teploy.product=observe
