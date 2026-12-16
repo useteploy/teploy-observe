@@ -26,6 +26,15 @@
 //     that validated recently are still looked up; any other key is refused
 //     with ErrTooManyAttempts WITHOUT a lookup. Known-good keys are still
 //     re-validated against the store, so revocation stays immediate.
+//   - With a key index (Config.Index), the hashes of every unrevoked key are
+//     held in memory: loaded at startup, refreshed periodically and reloaded
+//     whenever a key is minted, rotated or revoked (KeysChanged). While the
+//     index is fresh, a key that is not in it is refused WITHOUT a lookup and
+//     a key that is in it is exempt from every budget, so junk keys never
+//     reach the store and a valid key is never refused because a flood spent
+//     the budget - including after a restart, for a just-minted key, or for a
+//     cron that last ran an hour ago. If the index cannot be loaded (or a
+//     change is still reloading) the guard falls back to the budgets above.
 package authguard
 
 import (
@@ -57,9 +66,19 @@ const (
 	// the global failure budget (it is still looked up every time).
 	DefaultKnownGoodTTL = 15 * time.Minute
 	DefaultKnownGoodMax = 10000
-	window              = time.Minute
-	globalWindow        = time.Second
+	// DefaultIndexMaxAge is how long a loaded key index is trusted to refuse
+	// unknown keys without a lookup. Refreshes normally land far sooner
+	// (RunIndex); past this the guard falls back to the budgets.
+	DefaultIndexMaxAge = 5 * time.Minute
+	window             = time.Minute
+	globalWindow       = time.Second
 )
+
+// KeyLister lists the SHA-256 of every unrevoked API key
+// (*auth.AuthService).
+type KeyLister interface {
+	ActiveKeyHashes(ctx context.Context) ([][32]byte, error)
+}
 
 // Validator is the key check being wrapped (*auth.AuthService).
 type Validator interface {
@@ -76,7 +95,10 @@ type Config struct {
 	GlobalFailuresPerSecond int
 	KnownGoodTTL            time.Duration
 	KnownGoodMax            int
-	Now                     func() time.Time
+	// Index, when set, enables the in-memory key index (see package doc).
+	Index       KeyLister
+	IndexMaxAge time.Duration
+	Now         func() time.Time
 }
 
 type negEntry struct {
@@ -95,6 +117,10 @@ type Stats struct {
 	IPBlocked    int64 `json:"ip_blocked"`
 	GlobalShed   int64 `json:"global_shed"`
 	StoreLookups int64 `json:"store_lookups"`
+	// IndexRejected counts keys refused by the key index without a lookup.
+	IndexRejected int64 `json:"index_rejected"`
+	IndexKeys     int   `json:"index_keys"`
+	IndexFresh    bool  `json:"index_fresh"`
 }
 
 // Guard is a Validator with a negative cache and a per-IP failure limiter.
@@ -109,6 +135,13 @@ type Guard struct {
 
 	globalStart time.Time
 	globalFails int
+
+	// Key index (Config.Index): idx is trusted while idxAt is within
+	// IndexMaxAge. idxGen counts key changes, so a load that started before
+	// a change cannot install a set that misses it.
+	idx    map[[32]byte]struct{}
+	idxAt  time.Time
+	idxGen uint64
 
 	stats Stats
 }
@@ -136,6 +169,9 @@ func New(inner Validator, cfg Config) *Guard {
 	if cfg.KnownGoodMax <= 0 {
 		cfg.KnownGoodMax = DefaultKnownGoodMax
 	}
+	if cfg.IndexMaxAge <= 0 {
+		cfg.IndexMaxAge = DefaultIndexMaxAge
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -146,8 +182,106 @@ func New(inner Validator, cfg Config) *Guard {
 func (g *Guard) Stats() Stats {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.stats
+	st := g.stats
+	st.IndexKeys = len(g.idx)
+	st.IndexFresh = g.indexFreshLocked(g.cfg.Now())
+	return st
 }
+
+// RefreshIndex reloads the key index from Config.Index. On error the
+// previous index is kept and ages out after IndexMaxAge.
+func (g *Guard) RefreshIndex(ctx context.Context) error {
+	if g == nil || g.cfg.Index == nil {
+		return nil
+	}
+	g.mu.Lock()
+	gen := g.idxGen
+	g.mu.Unlock()
+	hashes, err := g.cfg.Index.ActiveKeyHashes(ctx)
+	if err != nil {
+		return err
+	}
+	m := make(map[[32]byte]struct{}, len(hashes))
+	for _, h := range hashes {
+		m[h] = struct{}{}
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.idxGen != gen {
+		// A key changed while this load ran; the reload that change
+		// triggered installs the current set.
+		return nil
+	}
+	g.idx = m
+	g.idxAt = g.cfg.Now()
+	return nil
+}
+
+// KeysChanged is called after a key is minted, rotated or revoked. The
+// index stops being trusted at once (so a just-minted key is looked up, not
+// refused) and is reloaded before returning.
+func (g *Guard) KeysChanged(ctx context.Context) {
+	if g == nil || g.cfg.Index == nil {
+		return
+	}
+	g.mu.Lock()
+	g.idxGen++
+	g.idxAt = time.Time{}
+	g.mu.Unlock()
+	_ = g.RefreshIndex(ctx)
+}
+
+// RunIndex loads the index now and then every interval until ctx ends.
+// onErr (optional) is told about failed loads.
+func (g *Guard) RunIndex(ctx context.Context, interval time.Duration, onErr func(error)) {
+	if g == nil || g.cfg.Index == nil {
+		return
+	}
+	load := func() {
+		lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := g.RefreshIndex(lctx); err != nil && onErr != nil {
+			onErr(err)
+		}
+	}
+	load()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			load()
+		}
+	}
+}
+
+// KnownGood reports, from memory only, whether key is in the fresh index or
+// validated recently. Callers in front of the guard (the pre-auth limiter)
+// use it to exempt valid keys from per-address budgets.
+func (g *Guard) KnownGood(key string) bool {
+	if g == nil || key == "" {
+		return false
+	}
+	kh := sha256.Sum256([]byte(key))
+	now := g.cfg.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.indexFreshLocked(now) {
+		_, ok := g.idx[kh]
+		return ok
+	}
+	return g.knownGoodLocked(kh, now)
+}
+
+func (g *Guard) indexFreshLocked(now time.Time) bool {
+	return g.cfg.Index != nil && g.idx != nil && !g.idxAt.IsZero() && now.Sub(g.idxAt) < g.cfg.IndexMaxAge
+}
+
+// errIndexInvalid is what an index refusal returns: the same text as the
+// store's answer for an unknown key, so callers cannot tell them apart.
+var errIndexInvalid = errors.New("auth: invalid api key")
 
 // ValidateAPIKey satisfies Validator for callers with no client IP; only the
 // negative cache applies.
@@ -170,6 +304,17 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 	// cached page behind a shared NAT) blocked every valid key from that
 	// address. The key is still checked against the store below.
 	known := g.knownGoodLocked(kh, now)
+	indexed := false
+	if g.indexFreshLocked(now) {
+		if _, indexed = g.idx[kh]; !indexed {
+			// Not an unrevoked key: refuse from memory, no lookup, nothing
+			// counted (it costs nothing to refuse).
+			g.stats.IndexRejected++
+			g.mu.Unlock()
+			return auth.ValidatedKey{}, errIndexInvalid
+		}
+		known = true
+	}
 	if !known && g.ipBlockedLocked(clientIP, now) {
 		g.stats.IPBlocked++
 		g.mu.Unlock()
@@ -210,6 +355,9 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 	}
 	g.neg[kh] = negEntry{err: err, expires: now.Add(g.cfg.NegativeTTL)}
 	delete(g.good, kh)
+	if indexed {
+		delete(g.idx, kh) // revoked (or its site deleted) since the last load
+	}
 	if !known {
 		// A known key that now fails was revoked, not guessed.
 		g.recordFailLocked(clientIP, now)

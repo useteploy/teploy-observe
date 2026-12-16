@@ -208,6 +208,7 @@ func (s *AuthService) CreateAPIKeyBy(ctx context.Context, siteID, label, created
 	if err != nil {
 		return "", APIKeyInfo{}, fmt.Errorf("auth: store api key: %w", err)
 	}
+	s.notifyKeysChanged(ctx)
 
 	info = APIKeyInfo{
 		KeyID:     keyID,
@@ -219,6 +220,41 @@ func (s *AuthService) CreateAPIKeyBy(ctx context.Context, siteID, label, created
 		CreatedBy: createdBy,
 	}
 	return plaintext, info, nil
+}
+
+// OnAPIKeysChanged registers fn to run after an API key is minted or revoked
+// (rotation is a mint plus a revoke). Set it once, before serving.
+func (s *AuthService) OnAPIKeysChanged(fn func(context.Context)) { s.keysChanged = fn }
+
+func (s *AuthService) notifyKeysChanged(ctx context.Context) {
+	if s.keysChanged != nil {
+		s.keysChanged(context.WithoutCancel(ctx))
+	}
+}
+
+// ActiveKeyHashes returns the SHA-256 of every unrevoked API key, for the
+// in-memory key index (internal/authguard). The revoked filter is applied
+// here rather than in SQL, like the other api_keys reads.
+func (s *AuthService) ActiveKeyHashes(ctx context.Context) ([][32]byte, error) {
+	rows, err := nucleus.Query[struct {
+		KeyHash string `db:"key_hash"`
+		Revoked string `db:"revoked"`
+	}](ctx, s.db.SQL(), "SELECT key_hash, revoked FROM api_keys")
+	if err != nil {
+		return nil, fmt.Errorf("%w: list key hashes: %w", ErrAuthUnavailable, err)
+	}
+	out := make([][32]byte, 0, len(rows))
+	for _, r := range rows {
+		if r.Revoked == "true" {
+			continue
+		}
+		var h [32]byte
+		if b, err := hex.DecodeString(r.KeyHash); err == nil && len(b) == len(h) {
+			copy(h[:], b)
+			out = append(out, h)
+		}
+	}
+	return out, nil
 }
 
 // ErrAuthUnavailable marks a validation failure caused by the AUTH STORE (or
@@ -287,6 +323,7 @@ func (s *AuthService) ValidateAPIKey(ctx context.Context, key string) (Validated
 // because they already filter on an ORDER-BY column.)
 func (s *AuthService) RevokeAPIKey(ctx context.Context, keyID string) error {
 	sql := s.db.SQL()
+	defer s.notifyKeysChanged(ctx)
 
 	row, err := nucleus.QueryOne[apiKeyRow](ctx, sql,
 		"SELECT key_id, tenant_id, site_id, key_hash, label, created_at, revoked, scopes FROM api_keys WHERE key_id = $1",
@@ -311,6 +348,7 @@ func (s *AuthService) RevokeAPIKey(ctx context.Context, keyID string) error {
 // Called on site deletion so a deleted site's keys can't keep ingesting.
 func (s *AuthService) RevokeKeysForSite(ctx context.Context, siteID string) error {
 	sql := s.db.SQL()
+	defer s.notifyKeysChanged(ctx)
 	rows, err := nucleus.Query[apiKeyRow](ctx, sql,
 		"SELECT key_id, tenant_id, site_id, key_hash, label, created_at, revoked, scopes FROM api_keys WHERE site_id = $1",
 		siteID,

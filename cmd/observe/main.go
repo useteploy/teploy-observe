@@ -895,7 +895,18 @@ func main() {
 	// Security audit 2026-12 (O-2): one key guard (negative cache, per-IP and
 	// instance-wide failed-lookup budgets) shared by every keyed ingest path,
 	// and a pre-auth per-IP + global request budget in front of the lookup.
-	keyGuard := authguard.New(authSvc, authguard.Config{})
+	keyGuard := authguard.New(authSvc, authguard.Config{Index: authSvc})
+	// The unrevoked key hashes live in memory: loaded now, every 30 s, and
+	// again whenever a key is minted or revoked. Junk keys are then refused
+	// without a lookup and valid keys are never shed by the failure budget.
+	authSvc.OnAPIKeysChanged(func(c context.Context) {
+		c, cancel := context.WithTimeout(c, 10*time.Second)
+		defer cancel()
+		keyGuard.KeysChanged(c)
+	})
+	go keyGuard.RunIndex(context.Background(), 30*time.Second, func(err error) {
+		logger.Warn("api key index refresh failed; unknown keys fall back to the lookup budget", "err", err)
+	})
 	preAuth := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit).Middleware
 	configureOTLPGRPC(logger, keyGuard, rateLimiter, traceIngest, metricsSvc, logSvc)
 	// Hydrate per-site caps from the sites table so the first ingest after

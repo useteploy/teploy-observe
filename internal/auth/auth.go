@@ -37,6 +37,9 @@ type AuthService struct {
 	// revocation. A process-wide mutex is the documented single-writer
 	// mitigation; observe runs one instance per database.
 	credentialMu sync.Mutex
+	// keysChanged (OnAPIKeysChanged) runs after an API key is minted or
+	// revoked, so an in-memory key index can reload.
+	keysChanged func(context.Context)
 }
 
 // Principals exposes the shared principal store so services that manage user
