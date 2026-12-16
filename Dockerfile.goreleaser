@@ -2,11 +2,18 @@
 # it into the build context, so there is no Go toolchain or vendor/ here — that
 # sidesteps the vendor-in-build-context problem that deferred Docker in v0.1.0.
 # The from-source Dockerfile (used by docker-compose for dev) is kept separately.
-FROM alpine:3.21
+#
+# Security audit 2026-12 (B-1): alpine:3.21 left scheduled support on
+# 2026-11-01. 3.25 is a supported branch (main and community until
+# 2028-11-01; tini comes from community). Pinned to the multi-arch index
+# digest so every release platform resolves to the same base, and
+# `apk upgrade` pulls the branch's security fixes for the base packages the
+# digest predates. Keep in lockstep with the from-source Dockerfile.
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Teploy Dash finds candidate instances by this label (see Dockerfile).
 LABEL dev.teploy.product=observe
 # tini is PID 1: it reaps orphaned healthcheck processes (see Dockerfile).
-RUN apk add --no-cache ca-certificates tzdata tini
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata tini
 ARG TARGETPLATFORM
 COPY $TARGETPLATFORM/observe /usr/local/bin/observe
 

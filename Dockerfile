@@ -4,7 +4,14 @@
 # 1.25, not 1.24: go.opentelemetry.io/proto/otlp (the OTLP protobuf types
 # behind /v1/traces, /v1/metrics and /v1/logs) declares go 1.25.0, as do the
 # golang.org/x/* versions it pulls in. On 1.24 the vendored build fails.
-FROM golang:1.26-alpine AS builder
+#
+# Security audit 2026-12 (B-1): the builder is pinned to the exact Go patch
+# release go.mod names (toolchain go1.26.12) AND to the image's multi-arch
+# index digest. A floating tag makes builds non-reproducible and lets the
+# toolchain move without a commit saying so. To bump: change the tag, take
+# the new digest from the registry (`docker buildx imagetools inspect
+# golang:<tag>` or the registry API), and change both together.
+FROM golang:1.26.12-alpine@sha256:d8fb4fff81351d1107e8cf6e1e542e556dcb78bb55e70631c65813e4a4e685dd AS builder
 
 RUN apk add --no-cache git ca-certificates
 WORKDIR /src
@@ -13,20 +20,37 @@ COPY . .
 
 # Vendor mode is automatic when vendor/ is present and go.mod's go
 # directive is >= 1.14.  -trimpath strips local paths from the binary.
+#
+# Build metadata (security audit 2026-12, O-1): /healthz reported "dev" /
+# "unknown" on every from-source build, so an operator could not tell which
+# commit was running. Pass them as build args:
+#   docker build --build-arg VERSION=v0.2.6 --build-arg COMMIT=$(git rev-parse HEAD) .
+# The commit is in the build context, not in the image labels, which is where
+# a deploy tool otherwise records it.
+ARG VERSION=dev
+ARG COMMIT=unknown
 RUN CGO_ENABLED=0 GOOS=linux go build \
         -mod=vendor \
         -trimpath \
-        -ldflags="-s -w" \
+        -ldflags="-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}" \
         -o /observe \
         ./cmd/observe
 
-FROM alpine:3.21
+# Security audit 2026-12 (B-1): alpine:3.21 left scheduled support on
+# 2026-11-01. 3.25 is a supported branch (main and community until
+# 2028-11-01), which matters here because tini comes from community - on
+# 3.24 community stopped receiving fixes when 3.25 was released. The digest
+# is the multi-arch index for the tag, so amd64 and arm64 resolve to the
+# same base. `apk upgrade` then pulls the branch's security fixes for the
+# base packages (musl, busybox, zlib) that the pinned digest predates, and
+# the runtime packages re-resolve from 3.25's repos on every build.
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 # Teploy Dash finds candidate instances by this label, then confirms them with
 # GET /.well-known/teploy.json before doing anything.
 LABEL dev.teploy.product=observe
 # tini is PID 1 (see ENTRYPOINT): it reaps orphaned processes, which observe
 # itself never does.
-RUN apk add --no-cache ca-certificates tzdata tini
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates tzdata tini
 COPY --from=builder /observe /usr/local/bin/observe
 
 # Audit F50: run as a dedicated unprivileged identity instead of the image's
