@@ -18,6 +18,12 @@ import (
 type PreAuthLimiter struct {
 	perIP  *RateLimiter
 	global *RateLimiter
+	// KnownKey, when set, reports from memory whether the request carries a
+	// valid API key (authguard's key index). Such a request skips the
+	// per-IP bucket: that bucket is sized for one client, while a large
+	// site's real traffic can arrive from one address (a server, a NAT)
+	// at its own, higher, per-site cap - which still applies after auth.
+	KnownKey func(r *http.Request) bool
 }
 
 // globalBucketKey cannot collide with a real client address.
@@ -39,10 +45,14 @@ func NewPreAuthLimiter(perIPRate, globalRate int) *PreAuthLimiter {
 
 // Allow reports whether a request from ip may proceed to key validation.
 func (p *PreAuthLimiter) Allow(ip string) bool {
+	return p.allow(ip, false)
+}
+
+func (p *PreAuthLimiter) allow(ip string, knownKey bool) bool {
 	if p == nil {
 		return true
 	}
-	if p.perIP != nil && ip != "" && !p.perIP.Allow("", ip) {
+	if !knownKey && p.perIP != nil && ip != "" && !p.perIP.Allow("", ip) {
 		return false
 	}
 	if p.global != nil && !p.global.Allow(globalBucketKey, "") {
@@ -55,7 +65,8 @@ func (p *PreAuthLimiter) Allow(ip string) bool {
 // the caller's IP or the instance-wide pre-auth budget is exhausted.
 func (p *PreAuthLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !p.Allow(requestIP(r)) {
+		known := p != nil && p.KnownKey != nil && p.KnownKey(r)
+		if !p.allow(requestIP(r), known) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)

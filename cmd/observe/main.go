@@ -907,7 +907,11 @@ func main() {
 	go keyGuard.RunIndex(context.Background(), 30*time.Second, func(err error) {
 		logger.Warn("api key index refresh failed; unknown keys fall back to the lookup budget", "err", err)
 	})
-	preAuth := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit).Middleware
+	preAuthLimiter := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit)
+	preAuthLimiter.KnownKey = func(req *http.Request) bool {
+		return keyGuard.KnownGood(strings.TrimSpace(req.Header.Get("X-API-Key")))
+	}
+	preAuth := preAuthLimiter.Middleware
 	configureOTLPGRPC(logger, keyGuard, rateLimiter, traceIngest, metricsSvc, logSvc)
 	// Hydrate per-site caps from the sites table so the first ingest after
 	// a restart honors admin overrides.

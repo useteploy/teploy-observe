@@ -48,3 +48,51 @@ func TestPreAuthLimiterRefusesBeforeDownstream(t *testing.T) {
 		t.Fatalf("global: downstream ran %d times across many IPs, want 8", calls)
 	}
 }
+
+// Review of the 2026-12 security fixes, item 5: a request carrying a key the
+// guard knows is valid skips the per-IP bucket (a big site's server or NAT
+// sends far more than one client's share from one address); junk keys from
+// the same address are still bucketed, and the global bucket still applies.
+func TestPreAuthLimiterExemptsKnownKeysFromThePerIPBucket(t *testing.T) {
+	calls := 0
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++ })
+	p := NewPreAuthLimiter(5, 0)
+	p.KnownKey = func(r *http.Request) bool { return r.Header.Get("X-API-Key") == "valid" }
+	h := p.Middleware(next)
+	send := func(key string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/events", nil)
+		req.RemoteAddr = "198.51.100.9:1234"
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for i := 0; i < 20; i++ {
+		send("junk")
+	}
+	if code := send("junk"); code != http.StatusTooManyRequests {
+		t.Fatalf("junk from a spent address: %d, want 429", code)
+	}
+	for i := 0; i < 500; i++ {
+		if code := send("valid"); code != http.StatusOK {
+			t.Fatalf("known key request %d refused with %d", i, code)
+		}
+	}
+
+	g := NewPreAuthLimiter(0, 5)
+	g.KnownKey = p.KnownKey
+	gh := g.Middleware(next)
+	refused := 0
+	for i := 0; i < 50; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/events", nil)
+		req.Header.Set("X-API-Key", "valid")
+		rec := httptest.NewRecorder()
+		gh.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			refused++
+		}
+	}
+	if refused == 0 {
+		t.Fatal("the global bucket must still bound known keys")
+	}
+}
