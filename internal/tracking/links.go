@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -152,7 +153,9 @@ func (s *LinkService) remember(slug string, t linkTarget) {
 }
 
 // resolve finds slug's link: from the index, else (within AllowLookup) from
-// the store. found=false with a nil error means "no such link".
+// the store. found=false with a nil error means "no such link"; an error
+// means the answer is unknown (lookup refused without a current index, or
+// the store failed).
 func (s *LinkService) resolve(r *http.Request, slug string) (linkTarget, bool, error) {
 	s.mu.RLock()
 	t, ok := s.idx[slug]
@@ -171,8 +174,12 @@ func (s *LinkService) resolve(r *http.Request, slug string) (linkTarget, bool, e
 		return linkTarget{}, false, nil
 	}
 	link, err := s.GetLinkBySlug(r.Context(), slug)
-	if err != nil {
+	if errors.Is(err, ErrLinkNotFound) {
 		return linkTarget{}, false, nil
+	}
+	if err != nil {
+		// The store failed: the link may exist, so this is not a miss.
+		return linkTarget{}, false, err
 	}
 	t = linkTarget{LinkID: link.LinkID, TenantID: link.TenantID, Destination: link.Destination}
 	s.remember(slug, t)
@@ -305,9 +312,13 @@ func (s *LinkService) ListLinks(ctx context.Context, tenantID, siteID string) ([
 	return links, nil
 }
 
-// GetLinkBySlug finds a tracked link by its slug.
+// ErrLinkNotFound: no tracked link has the slug. Any other GetLinkBySlug
+// error is the store failing, not a miss.
+var ErrLinkNotFound = errors.New("tracking: link not found")
+
+// GetLinkBySlug finds a tracked link by its slug. A miss is ErrLinkNotFound.
 func (s *LinkService) GetLinkBySlug(ctx context.Context, slug string) (TrackedLink, error) {
-	link, err := nucleus.QueryOne[TrackedLink](ctx, s.DB.SQL(),
+	links, err := nucleus.Query[TrackedLink](ctx, s.DB.SQL(),
 		`SELECT link_id, tenant_id, site_id, name, destination, slug, click_count, created_at, version
 		 FROM tracked_links WHERE slug = $1`,
 		slug,
@@ -315,7 +326,10 @@ func (s *LinkService) GetLinkBySlug(ctx context.Context, slug string) (TrackedLi
 	if err != nil {
 		return TrackedLink{}, fmt.Errorf("tracking: get link by slug: %w", err)
 	}
-	return link, nil
+	if len(links) == 0 {
+		return TrackedLink{}, ErrLinkNotFound
+	}
+	return links[0], nil
 }
 
 // RecordClick records a click event for a link identified by slug.
@@ -390,8 +404,8 @@ func (s *LinkService) ClickHandler() http.HandlerFunc {
 		}
 		link, found, err := s.resolve(r, slug)
 		if err != nil {
-			// Only when the index is not current AND the lookup budget is
-			// spent: the link may well exist, so this is not a 404.
+			// The index is not current and the lookup budget is spent, or
+			// the store failed: the link may well exist, so this is not a 404.
 			w.Header().Set("Retry-After", "5")
 			http.Error(w, "link temporarily unavailable", http.StatusServiceUnavailable)
 			return

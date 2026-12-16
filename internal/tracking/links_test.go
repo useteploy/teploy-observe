@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/neutron-build/neutron/go/nucleus"
 	"github.com/useteploy/teploy-observe/internal/nucleustest"
@@ -308,5 +309,48 @@ func TestSlugsAre64Bit(t *testing.T) {
 	}
 	if !validSlug("deadbeef") || validSlug("0123456789") {
 		t.Fatal("slug validation")
+	}
+}
+
+// Re-review item 5: only a real miss is a 404. A store error while looking a
+// slug up is answered 503 with Retry-After - the link may well exist - and
+// the pixel still serves its GIF.
+func TestSlugLookupStoreErrorIs503NotMiss(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := schema.Apply(ctx, db); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	svc := NewLinkService(db)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /t/{slug}/pixel.gif", svc.PixelHandler())
+	mux.HandleFunc("GET /l/{slug}", svc.ClickHandler())
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w
+	}
+
+	if w := get("/l/0123456789abcdef"); w.Code != http.StatusNotFound {
+		t.Fatalf("real miss: %d, want 404", w.Code)
+	}
+	if _, err := svc.GetLinkBySlug(ctx, "0123456789abcdef"); !errors.Is(err, ErrLinkNotFound) {
+		t.Fatalf("GetLinkBySlug on a miss: %v, want ErrLinkNotFound", err)
+	}
+
+	db.Close() // the store is now unreachable
+	w := get("/l/fedcba9876543210")
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("store error: %d (Retry-After %q), want 503 with Retry-After", w.Code, w.Header().Get("Retry-After"))
+	}
+	if _, err := svc.GetLinkBySlug(ctx, "fedcba9876543210"); err == nil || errors.Is(err, ErrLinkNotFound) {
+		t.Fatalf("GetLinkBySlug on a store error: %v, want a non-miss error", err)
+	}
+	if w := get("/t/fedcba9876543210/pixel.gif"); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), transparentGIF) {
+		t.Fatalf("pixel on a store error: %d", w.Code)
 	}
 }
