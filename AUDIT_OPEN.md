@@ -68,6 +68,39 @@ instance resolve within the lookup budget until the next one-minute index
 refresh, and api_keys rewritten by a backup restore join the key index at
 the next 30-second refresh.
 
+Follow-up on `fix/auth-grace-after-bootstrap`, with regression tests in
+internal/auth, cmd/observe and internal/platform: the first-run grace period
+was decided by counting local accounts, so an install that HAD been set up
+but whose account rows were gone (a manual delete, a restore) read as a
+fresh one — the dashboard reopened unauthenticated and `/setup` could be
+re-run to take it over. The gates now also require that the setup claim
+(`auth:bootstrap_admin_claimed`) was never taken; a store that cannot answer
+either read fails closed. A set-up install with no account is locked: 503
+naming the recovery, wizard closed, an Error at startup and once per process
+from the gates. Recovery is a restart with `OBSERVE_ADMIN_PASSWORD`, which
+recreates the admin. Startup marks installs whose accounts predate the claim,
+and restores (archives carry the tables, not the key); `POST
+/api/v1/platform/users` marks the install too, having been the one path that
+created a first account without the claim. Demoting the last administrator
+answers 409 instead of a generic 500 (R08; the refusal itself is unchanged).
+Not changed: F02 stays open for an install that was never set up; there is
+still no API to delete an account, and a tripwire in the service-token route
+sweep fails if one is added without the last-administrator guard; on a locked
+install the login page itself still says "invalid credentials" — the recovery
+is in the 503 body and the log. Verification: the engine-free tests run in a
+plain `go test ./...`; the store-backed ones, and the full serial suite, were
+then run against a live engine (`ghcr.io/neutron-build/nucleus:v1.3.0`,
+digest 089bf23d, binary banner v1.2.2;
+`OBSERVE_REQUIRE_NUCLEUS=1 go test -p 1 ./...`). All of it passed except one
+test unrelated to this change, `TestR5NativeMergeBelowAtAboveOldBoundAndUnmerge`
+in internal/errors, which overran its five-minute budget on a host saturated
+by other work and passed standalone on the same commit (277 s) and on the
+base commit (271 s). Each refusal here was checked against a mutant that
+reinstates the old behaviour, on the real store where one is involved: the
+gate ignoring the claim, the wizard's write path ignoring it, the recovery
+inverted, the startup backfill removed, and the last-administrator count run
+without the store mutex (both demotions then pass, 10 runs out of 10).
+
 Second review round, same branch, each with a regression test: known keys
 get their own pre-auth bucket per (key, /64) sized to the largest site cap
 and clamped to a quarter of the global bucket, so a known key cannot drain
@@ -343,7 +376,9 @@ the round-4 series):
   serialized principal mutation (count query failure fails closed). OIDC
   role refresh (UpsertOIDC) is deliberately unguarded — the IdP is
   authoritative; SSO-only installs document break-glass via
-  OBSERVE_ADMIN_USER provisioning.
+  OBSERVE_ADMIN_USER provisioning. Since the 2026-12 follow-up the refusal
+  is the `principals.ErrLastLocalAdmin` sentinel and the API answers it
+  with 409 rather than a generic 500.
 - R09: stream tickets inherit the PARENT token's version, never the current
   one — a concurrent demotion/revocation can no longer be upgraded into a
   fresh-version ticket with stale role claims. Equality recheck preserved.
@@ -487,8 +522,10 @@ the round-4 series):
 
 Round-4 deferrals (new):
 
-- R01 = F02 (unchanged standing deferral — first-run grace is a product
-  decision; mitigations unchanged).
+- R01 = F02 (unchanged standing deferral — first-run grace on a
+  never-set-up install is a product decision, and that window's mitigations
+  are unchanged. Installs that had already been set up left the window in
+  the 2026-12 follow-up; see F02).
 - R03 = AUD-003/TO-006 (unchanged — atomic bootstrap claim-as-record).
 - R24/R25 = TO-021/TO-022 + F39-full (unchanged — replay pagination +
   causal ordering ride the versioned player protocol).
@@ -862,7 +899,9 @@ documented first-run experience (`docker run` → wizard → admin) and is a
 product decision, not a contained bug fix. Mitigations in place: the
 documented deployment topology keeps :3000 tailnet-only (the public ingest
 listener 404s setup routes by default-deny), EnsureAdmin is atomic
-first-writer-wins, and the grace closes permanently once any admin exists.
+first-writer-wins, and the grace closes permanently once the install has
+been set up — keyed on the setup claim since the 2026-12 follow-up, not on
+the account count, so losing the account rows does not bring it back.
 Revisit trigger: observe ever exposed on a public address by default, or a
 request for headless/multi-tenant installs.
 

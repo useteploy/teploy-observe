@@ -34,7 +34,9 @@ the root `Dockerfile` explicitly.
 
 Open `http://localhost:3000`. First visit lands on the setup wizard — there's
 no default password to change later, since none is set until you choose one
-there.
+there. The wizard is offered only until the install has been set up; it does
+not come back if the account rows are later lost (see [Admin accounts and
+recovery](#admin-accounts-and-recovery)).
 
 ### Install script
 
@@ -437,7 +439,7 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `OBSERVE_SECRET_KEY` | (unset) | Master key for encrypting stored secrets (LLM API key, S3/R2 credentials) at rest; required to configure those features. Backups derive their key from it when `OBSERVE_BACKUP_ENCRYPTION_KEY` is unset. |
 | `OBSERVE_BACKUP_ENCRYPTION_KEY` | (unset) | Backup key, base64 of 32 bytes. Backups are always encrypted and refuse to run without this or `OBSERVE_SECRET_KEY`. |
 | `OBSERVE_ADMIN_USER` | `admin` | Bootstrap admin username. |
-| `OBSERVE_ADMIN_PASSWORD` | (unset) | Bootstrap admin password; unset means no default — the `/setup` wizard creates the account on first visit. |
+| `OBSERVE_ADMIN_PASSWORD` | (unset) | Admin password for a never-set-up install: set it to create the account at startup, or leave it unset and the `/setup` wizard creates it on first visit. Also the recovery for a locked install: while it is set, any startup that finds no local account recreates the admin with it. See [Admin accounts and recovery](#admin-accounts-and-recovery). |
 | `OBSERVE_SESSION_SALT` | (random) | Session-ID hashing salt — set it to keep session/visitor IDs stable across restarts. |
 | `OBSERVE_DEMO_MODE` | (unset) | Set to `true` to lock the deployment to a read-only public demo (write ops on `/api/v1/*` return 403). |
 | `OBSERVE_SEED_DEMO` | (unset) | Set to `true` for first-boot demo seeding (off by default; also on when demo mode is set). |
@@ -497,6 +499,34 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `TEPLOY_NAV_SHIP_URL` | | URL of your Teploy Ship dashboard. When set, it appears in the top-left cross-product switcher. |
 | `TEPLOY_NAV_CLOUD_URL` | | URL of your Teploy Cloud dashboard (for example `https://cloud.teploy.com`). When set, it appears in the top-left cross-product switcher. |
 
+### Admin accounts and recovery
+
+Until the first account exists the dashboard is open: the first visit lands
+on the setup wizard, which creates the admin, or `OBSERVE_ADMIN_PASSWORD`
+creates it at startup. That open state is the *first-run grace period*, and
+it ends for good once the install has been set up. Observe records that in a
+setup claim (`auth:bootstrap_admin_claimed` in Nucleus KV) rather than by
+counting accounts, so it does not return if the account rows are deleted by
+hand or dropped by a restore.
+
+An install that was set up and then lost every account is **locked**. No
+sign-in can succeed, so every dashboard request is refused with a `503` that
+names the recovery, and the setup wizard stays closed — it cannot be re-run
+to take the install over. Startup logs the state and the recovery at Error.
+
+To recover, restart with `OBSERVE_ADMIN_PASSWORD` set (`OBSERVE_ADMIN_USER`
+names the account, `admin` by default). The admin is recreated at startup,
+before the listener opens, and the restart logs a Warn. Note what keeping the
+variable set means: from then on, any startup that finds no local account
+recreates the admin with it.
+
+`OBSERVE_RESET_ADMIN_PASSWORD` changes the password of the existing first
+administrator at startup. It needs an account to act on, so it cannot recover
+a locked install. Unset it after use.
+
+Backups carry the tables but not the setup claim. A restored install is
+marked as set up at its first startup, so nothing there needs doing by hand.
+
 ### Single sign-on (OIDC)
 
 Optional. When `OBSERVE_OIDC_ISSUER` and `OBSERVE_OIDC_CLIENT_ID` are set, the
@@ -504,8 +534,10 @@ login page offers an SSO button and Observe acts as an OpenID Connect relying
 party (authorization-code flow with PKCE), minting its normal JWT after the IdP
 authenticates the user. Password login stays available as the break-glass path.
 Register `https://<your-observe-host>/api/v1/auth/oidc/callback` as the redirect
-URI with your provider. When SSO is enabled, the first-run open-access grace
-period is disabled (authentication becomes required).
+URI with your provider. The first-run open-access grace period (see [Admin
+accounts and recovery](#admin-accounts-and-recovery)) is disabled when SSO is
+enabled: authentication is always required. An install with SSO is never
+locked either, since the IdP is a way in.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
