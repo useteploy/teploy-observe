@@ -34,7 +34,10 @@ docker compose up -d
   [backup-restore.md](backup-restore.md).
 - No default password: the first browser visit lands on the `/setup` wizard.
   Setting `OBSERVE_ADMIN_PASSWORD` in the environment skips the wizard and
-  creates that account at boot.
+  creates that account at boot. The wizard is offered only to an install that
+  was never set up; one that later loses its accounts is locked until it is
+  restarted with `OBSERVE_ADMIN_PASSWORD` set (README: Admin accounts and
+  recovery).
 - Warning: the Compose file starts Nucleus with `NUCLEUS_ALLOW_NO_AUTH=1`,
   relying on the internal network for protection. Do not publish the Nucleus
   port.

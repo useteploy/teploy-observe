@@ -72,7 +72,8 @@ A product can link an admin to the filled-in form with
 scopes are dropped, and the admin still presses Create.
 
 The token is shown once and stored as a SHA-256 hash. All three routes require a
-signed-in admin, even during the first-run grace period, when other routes are open.
+signed-in admin, even during the first-run grace period (an install that was
+never set up), when other routes are open.
 
 | Scope | Allows |
 |---|---|

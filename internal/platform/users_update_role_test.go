@@ -2,7 +2,9 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -141,44 +143,35 @@ func userRows(ctx context.Context, t *testing.T, db *nucleus.Client, userID stri
 	return rows[0].N
 }
 
-// TestUpdateRoleRefusesLastLocalAdmin (R08, round 4): removing the final
-// local administrator strands recovery — setup stays closed (local principals
-// exist) while the password-reset path has no account to reset. The demotion
-// is refused inside the serialized mutation; promoting that same user back to
-// admin stays legal, and demotion is allowed again once a second admin
-// exists.
-//
-// The scratch Nucleus accumulates local admins from other suites, and this
-// gate is defined by their ABSENCE — so the test snapshots every other local
-// admin row, removes it for the duration, and restores it verbatim (version
-// bumped past its prior so the collapse keeps the restored row). Serial
-// execution (-p 1) makes the swap safe.
-func TestUpdateRoleRefusesLastLocalAdmin(t *testing.T) {
-	ctx := context.Background()
-	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
-	if err != nil {
-		t.Skipf("connect: %v", err)
-	}
-	defer db.Close()
-	if err := schema.Apply(ctx, db); err != nil {
-		t.Fatalf("apply schema: %v", err)
-	}
+// adminRow is one local administrator as stored: what a snapshot keeps.
+type adminRow struct {
+	ID           string `db:"id"`
+	Kind         string `db:"kind"`
+	Username     string `db:"username"`
+	Email        string `db:"email"`
+	PasswordHash string `db:"password_hash"`
+	Role         string `db:"role"`
+	Origin       string `db:"origin"`
+	CreatedAt    string `db:"created_at"`
+	InvitedBy    string `db:"invited_by"`
+	TokenVersion int64  `db:"token_version"`
+	Version      int64  `db:"version"`
+}
 
-	// Snapshot every standing local admin, then remove them for the test's
-	// duration.
-	type adminRow struct {
-		ID           string `db:"id"`
-		Kind         string `db:"kind"`
-		Username     string `db:"username"`
-		Email        string `db:"email"`
-		PasswordHash string `db:"password_hash"`
-		Role         string `db:"role"`
-		Origin       string `db:"origin"`
-		CreatedAt    string `db:"created_at"`
-		InvitedBy    string `db:"invited_by"`
-		TokenVersion int64  `db:"token_version"`
-		Version      int64  `db:"version"`
-	}
+// clearOtherLocalAdmins removes, for the duration of the test, every local
+// administrator the shared engine has accumulated from other suites, and
+// restores them verbatim afterwards (version bumped past its prior so the
+// collapse keeps the restored row). The last-administrator gate is defined by
+// their ABSENCE. Serial execution (-p 1) makes the swap safe.
+//
+// It owns the pool: do NOT also `defer db.Close()` in the caller. A test's
+// deferred calls run before its cleanups, so a pool closed by a defer is
+// gone by the time the restore runs — silently, since the restore ignores
+// the error. Registering the close here, first, makes the restore run
+// before it.
+func clearOtherLocalAdmins(t *testing.T, ctx context.Context, db *nucleus.Client) {
+	t.Helper()
+	t.Cleanup(func() { db.Close() })
 	snapshot, err := nucleus.Query[adminRow](ctx, db.SQL(),
 		`SELECT id, argMax(kind, version) AS kind, argMax(username, version) AS username,
 		        argMax(email, version) AS email, argMax(password_hash, version) AS password_hash,
@@ -197,14 +190,68 @@ func TestUpdateRoleRefusesLastLocalAdmin(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
+		bg := context.Background()
 		for _, row := range snapshot {
-			_, _ = db.SQL().Exec(context.Background(),
+			if _, err := db.SQL().Exec(bg,
 				`INSERT INTO principals (id, kind, username, email, password_hash, role, origin, created_at, invited_by, token_version, version)
 				 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 				row.ID, row.Kind, row.Username, row.Email, row.PasswordHash, row.Role, row.Origin,
-				row.CreatedAt, row.InvitedBy, row.TokenVersion, row.Version+1)
+				row.CreatedAt, row.InvitedBy, row.TokenVersion, row.Version+1); err != nil {
+				t.Errorf("restore admin %s: %v", row.ID, err)
+			}
 		}
 	})
+}
+
+// localAdmins reports how many local administrators the store currently
+// lists, through the same collapsed read the API uses.
+func localAdmins(ctx context.Context, t *testing.T, svc *UserService) int {
+	t.Helper()
+	users, err := svc.List(ctx)
+	if err != nil {
+		t.Fatalf("list users: %v", err)
+	}
+	n := 0
+	for _, u := range users {
+		if u.Kind == principals.KindLocal && u.Role == "admin" {
+			n++
+		}
+	}
+	return n
+}
+
+// awaitLocalAdmins waits for the store to list n local administrators. The
+// engine can answer a read from before a just-committed write, and neither
+// test below is about that window.
+func awaitLocalAdmins(ctx context.Context, t *testing.T, svc *UserService, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got := localAdmins(ctx, t, svc); got == want {
+			return
+		} else if time.Now().After(deadline) {
+			t.Fatalf("%d local administrators listed, want %d", got, want)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestUpdateRoleRefusesLastLocalAdmin (R08, round 4): removing the final
+// local administrator strands recovery — setup stays closed (local principals
+// exist) while the password-reset path has no account to reset. The demotion
+// is refused inside the serialized mutation; promoting that same user back to
+// admin stays legal, and demotion is allowed again once a second admin
+// exists.
+func TestUpdateRoleRefusesLastLocalAdmin(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Skipf("connect: %v", err)
+	}
+	if err := schema.Apply(ctx, db); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	clearOtherLocalAdmins(t, ctx, db)
 
 	store := principals.NewStore(db)
 	svc := NewUserService(store)
@@ -218,8 +265,8 @@ func TestUpdateRoleRefusesLastLocalAdmin(t *testing.T) {
 		_, _ = db.SQL().Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, solo.UserID)
 	})
 
-	if err := svc.UpdateRole(ctx, solo.UserID, "viewer"); err == nil {
-		t.Fatal("demoting the only local admin succeeded — recovery is stranded")
+	if err := svc.UpdateRole(ctx, solo.UserID, "viewer"); !errors.Is(err, principals.ErrLastLocalAdmin) {
+		t.Fatalf("demoting the only local administrator returned %v; want ErrLastLocalAdmin (a nil error strands recovery, any other error hides the reason)", err)
 	}
 	// Re-promotion of the standing admin is a no-op role change and must
 	// stay legal.
@@ -237,4 +284,69 @@ func TestUpdateRoleRefusesLastLocalAdmin(t *testing.T) {
 	if err := svc.UpdateRole(ctx, solo.UserID, "viewer"); err != nil {
 		t.Fatalf("demotion with a second admin standing was refused: %v", err)
 	}
+}
+
+// TestUpdateRoleConcurrentDemotionsKeepAnAdmin: the guard counts the other
+// administrators under the same store mutex as the write, so two demotions
+// released together — one for each of the last two administrators — cannot
+// both pass. Whichever lands second sees none left and is refused.
+func TestUpdateRoleConcurrentDemotionsKeepAnAdmin(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Skipf("connect: %v", err)
+	}
+	if err := schema.Apply(ctx, db); err != nil {
+		t.Fatalf("apply schema: %v", err)
+	}
+	clearOtherLocalAdmins(t, ctx, db)
+
+	svc := NewUserService(principals.NewStore(db))
+	username := "raceadmin_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	first, err := svc.Create(ctx, username, username+"@example.com", "hunter2hunter2", "admin", "bootstrap")
+	if err != nil {
+		t.Fatalf("create first admin: %v", err)
+	}
+	second, err := svc.Create(ctx, username+"_2", username+"2@example.com", "hunter2hunter2", "admin", "bootstrap")
+	if err != nil {
+		t.Fatalf("create second admin: %v", err)
+	}
+	t.Cleanup(func() {
+		// One id per statement: the engine's DML is keyed by id.
+		for _, id := range []string{first.UserID, second.UserID} {
+			_, _ = db.SQL().Exec(context.Background(), `DELETE FROM principals WHERE id = $1`, id)
+		}
+	})
+	// Both must be visible as administrators before the race, or the first
+	// demotion is refused for the wrong reason.
+	awaitLocalAdmins(ctx, t, svc, 2)
+
+	start := make(chan struct{})
+	results := make([]error, 2)
+	var wg sync.WaitGroup
+	for i, id := range []string{first.UserID, second.UserID} {
+		wg.Add(1)
+		go func(i int, id string) {
+			defer wg.Done()
+			<-start
+			results[i] = svc.UpdateRole(ctx, id, "viewer")
+		}(i, id)
+	}
+	close(start)
+	wg.Wait()
+
+	refused := 0
+	for i, err := range results {
+		switch {
+		case err == nil:
+		case errors.Is(err, principals.ErrLastLocalAdmin):
+			refused++
+		default:
+			t.Fatalf("demotion %d: %v", i, err)
+		}
+	}
+	if refused != 1 {
+		t.Errorf("of two simultaneous demotions of the last two administrators, %d were refused; want exactly 1", refused)
+	}
+	awaitLocalAdmins(ctx, t, svc, 1)
 }

@@ -93,6 +93,9 @@ services:
       OBSERVE_HOURLY_RETENTION_DAYS: "365"
       OBSERVE_JWT_SECRET: "${OBSERVE_JWT_SECRET:-}"
       OBSERVE_ADMIN_USER: "${OBSERVE_ADMIN_USER:-admin}"
+      # Creates the admin at first boot. Also the recovery for a locked
+      # install (set up, then left with no account): while this is set, any
+      # startup that finds no local account recreates the admin with it.
       OBSERVE_ADMIN_PASSWORD: "${OBSERVE_ADMIN_PASSWORD:-}"
       # TO-049: synthetic data is OFF by default — this file is also the
       # production path. Set OBSERVE_SEED_DEMO=true explicitly for the

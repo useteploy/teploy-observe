@@ -25,7 +25,7 @@ func WithRole(ctx context.Context, role string) context.Context {
 }
 
 // RoleFromContext returns the role placed by JWTAuthMiddleware, or "" if not
-// set (e.g., first-run grace period).
+// set (e.g., first-run grace period, where no session exists).
 func RoleFromContext(ctx context.Context) string {
 	if v, ok := ctx.Value(roleCtxKey{}).(string); ok {
 		return v
@@ -34,9 +34,11 @@ func RoleFromContext(ctx context.Context) string {
 }
 
 // RequireRole wraps a handler so only callers whose JWT carries one of the
-// allowed roles may pass. During the first-run grace period (no admin users
-// yet), all requests are allowed through — otherwise an unauthenticated user
-// would be locked out of the onboarding flow.
+// allowed roles may pass. During the first-run grace period — an install
+// that has never been set up — all requests are allowed through, otherwise
+// an unauthenticated user would be locked out of the onboarding flow. An
+// install that was set up and then lost its accounts is not in grace; see
+// accessState.
 func RequireRole(authSvc *AuthService, allowed ...string) neutron.Middleware {
 	allowSet := make(map[string]struct{}, len(allowed))
 	for _, r := range allowed {
@@ -44,14 +46,11 @@ func RequireRole(authSvc *AuthService, allowed ...string) neutron.Middleware {
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			hasAdmins, err := authSvc.HasAdminUsers(r.Context())
-			if err != nil {
-				neutron.WriteError(w, r, neutron.ErrInternal("auth check unavailable"))
+			refused, grace := authSvc.gateRequest(w, r)
+			if refused {
 				return
 			}
-			// Grace period only when there is no way to authenticate yet — no
-			// local admins AND no SSO. With OIDC configured, require auth.
-			if !hasAdmins && !authSvc.OIDCEnabled() {
+			if grace {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -67,6 +66,42 @@ func RequireRole(authSvc *AuthService, allowed ...string) neutron.Middleware {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// gateRequest is the step both dashboard middlewares open with, so the two
+// cannot drift. It writes the response itself — and reports refused — when
+// the request must stop: the install is locked, or the store cannot answer
+// the gate's question. Otherwise it reports whether the request continues
+// in the first-run grace period (unauthenticated) or must authenticate.
+func (s *AuthService) gateRequest(w http.ResponseWriter, r *http.Request) (refused, grace bool) {
+	state, err := s.accessState(r.Context())
+	if err != nil {
+		// Fail closed: a store that cannot answer is never treated as grace.
+		neutron.WriteError(w, r, neutron.ErrInternal("auth check unavailable"))
+		return true, false
+	}
+	switch state {
+	case accessGrace:
+		return false, true
+	case accessLocked:
+		s.refuseLocked(w, r)
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// refuseLocked answers a request made while the install is locked
+// (accessLocked): nobody can hold a valid session, so the request is refused
+// for that reason rather than for a missing or bad credential.
+//
+// 503, not 401. The caller's credential is not what failed and no sign-in
+// can succeed; and the dashboard treats a 401 as "session expired", drops
+// the stored token and redirects to a login form that cannot work, which
+// would hide the message. A 503 is shown.
+func (s *AuthService) refuseLocked(w http.ResponseWriter, r *http.Request) {
+	s.noteLocked()
+	neutron.WriteError(w, r, neutron.ErrServiceUnavailable(LockedMessage))
 }
 
 // queryTokenAllowedPaths lists URL path prefixes where a query-string
@@ -101,8 +136,11 @@ func queryTokenAllowed(r *http.Request) bool {
 const RenewedTokenHeader = "X-Observe-Token"
 
 // JWTAuthMiddleware returns middleware that validates JWT tokens from the
-// Authorization: Bearer <token> header. If no admin users exist yet
-// (first-run grace period), requests are allowed through unauthenticated.
+// Authorization: Bearer <token> header. During the first-run grace period —
+// an install that has never been set up — requests are allowed through
+// unauthenticated. A set-up install that lost its account rows is locked
+// instead (see accessState): every request is refused, because no token can
+// be valid.
 //
 // AUD-008 (round 2): the query string accepts ONLY short-lived stream
 // tickets (?ticket=), never a normal access JWT - a 30-day bearer credential
@@ -114,15 +152,14 @@ const RenewedTokenHeader = "X-Observe-Token"
 func JWTAuthMiddleware(authSvc *AuthService) neutron.Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Grace period: if there is no way to authenticate yet (no admin
-			// users AND no SSO), allow unauthenticated access for onboarding.
-			// Fail closed on a DB error rather than treating it as grace.
-			hasAdmins, err := authSvc.HasAdminUsers(r.Context())
-			if err != nil {
-				neutron.WriteError(w, r, neutron.ErrInternal("auth check unavailable"))
+			// The gate: grace admits the request for onboarding; locked and
+			// an unreadable store are refused here, before any credential is
+			// looked at.
+			refused, grace := authSvc.gateRequest(w, r)
+			if refused {
 				return
 			}
-			if !hasAdmins && !authSvc.OIDCEnabled() {
+			if grace {
 				next.ServeHTTP(w, r)
 				return
 			}

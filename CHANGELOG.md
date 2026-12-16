@@ -2,6 +2,39 @@
 
 All notable changes to Observe are recorded here.
 
+## Unreleased
+
+### Security
+
+- **A configured install no longer reopens unauthenticated if every local
+  account is removed.** The dashboard's first-run grace period used to apply
+  whenever it counted zero local accounts. That is right on a fresh install
+  and wrong on a set-up install whose account rows have disappeared (a
+  manual delete, a restore that dropped them): the dashboard silently
+  reopened to anyone who could reach it, and `/setup` could be run again to
+  take the install over. Grace now also requires that the install was never
+  set up, which is recorded by a setup claim (`auth:bootstrap_admin_claimed`
+  in Nucleus KV) that the setup paths take and nothing clears. A set-up
+  install with no account is **locked** instead: every dashboard request is
+  refused with a `503` naming the recovery, the setup wizard stays closed,
+  and startup logs the same at Error.
+- **Recovery is `OBSERVE_ADMIN_PASSWORD`.** Restart with it set and the
+  admin is recreated at startup (a Warn log says so). While it is set, any
+  startup that finds no local account recreates the admin with it.
+  `OBSERVE_RESET_ADMIN_PASSWORD` is unchanged: it resets an existing
+  account, so it cannot recover a locked install.
+- On upgrade, an install whose accounts predate the setup claim is marked at
+  startup (an Info log), as is one rebuilt from a backup: archives carry the
+  tables, not the claim. Creating an account through
+  `POST /api/v1/platform/users` now marks the install as well, so the first
+  account sets things up however it is created.
+- A store that cannot answer the grace check still fails closed, and a
+  dashboard that briefly counts zero accounts no longer opens: both reads
+  have to agree that the install was never set up.
+- Demoting the last local administrator (`POST
+  /api/v1/platform/users/{user_id}/role`) answers `409` with the reason. The
+  refusal is unchanged; it used to surface as a generic `500`.
+
 ## v0.3.0 — 2026-12-16
 
 December 2026 security audit release.
