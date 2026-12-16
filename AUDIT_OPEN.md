@@ -21,8 +21,8 @@ parentheses), with regression tests:
 
 - O-2 (`fix(ingest): rate-limit keyed ingest before the API-key lookup`):
   per-IP and instance-wide pre-auth limiter, authguard negative cache and
-  failed-lookup budget on HTTP ingest. No positive key cache, on purpose:
-  every request still re-validates, so revocation stays immediate.
+  failed-lookup budget on HTTP ingest. Every valid request still
+  re-validates against the store, so revocation stays immediate.
 - O-3 (`fix(links): budget the public pixel and redirect, cap stored
   headers`): per-IP and global budgets, Referer 2 KiB / UA 512 B caps, 64-bit
   slugs for new links. Existing 32-bit slugs keep working and stay
@@ -49,6 +49,24 @@ parentheses), with regression tests:
   dashboard`): enforced `script-src 'self'` plus the inline theme script's
   hash; `OBSERVE_CSP_REPORT_ONLY` is the escape hatch. Browser coverage in
   `e2e/tests/csp.spec.ts` (CI e2e-smoke).
+
+Review of those fixes (before merge), fixed on the same branch with
+regression tests: a stale key repeated from a shared address no longer
+blocks that address's valid keys (item 1); the unrevoked key hashes are
+held in memory, so junk keys never reach the store and valid keys are never
+shed by the failure budget (2); keys in that index skip the pre-auth per-IP
+bucket (5); rate-limit buckets are per IPv6 /64 and the least recently used
+is evicted instead of refusing new addresses (3); known tracked links always
+redirect from an in-memory slug index, only recording is budgeted, and the
+pixel has its own larger budget (4); the public /healthz keeps the release
+version so `observe upgrade` works on a tailnet bind (6); a proxied loopback
+request is not a local health caller (7); sign-in uses a progressive delay
+and a store outage is not a failed login (8); the runtime is pinned to the
+Alpine 3.25.1 point release (10). The guarded AI/export transports ignore
+HTTPS_PROXY (CHANGELOG). Not changed: tracked links created on another
+instance resolve within the lookup budget until the next one-minute index
+refresh, and api_keys rewritten by a backup restore join the key index at
+the next 30-second refresh.
 
 Open, outside this repository's code: O-8 (Nucleus on a shared network with
 the insecure-mode flags set: deploy config), D-3 (bootstrap credentials in
