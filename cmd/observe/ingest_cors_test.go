@@ -37,7 +37,7 @@ func ingestTestServer(t *testing.T, apiKeyMW neutron.Middleware, rl *ingest.Rate
 	app := neutron.New(neutron.WithMiddleware(queryRefusalMetadata, securityHeadersMiddleware(true)))
 	r := app.Router()
 	r.HandleFunc("OPTIONS /api/v1/{path...}", ingestPreflight)
-	g := r.Group("/api/v1", ingestMiddleware(apiKeyMW, rl, 10*time.Second)...)
+	g := r.Group("/api/v1", ingestMiddleware(passThrough, apiKeyMW, rl, 10*time.Second)...)
 	neutron.Post(g, "/replays", replayIngestHandler(replays.NewReplayService(nil)))
 	// A handler-produced 503 (durable-mode refusal shape), on an allowlisted path.
 	g.HandleFunc("POST /logs", func(w http.ResponseWriter, r *http.Request) {
@@ -157,4 +157,40 @@ func TestIngestServerIdleTimeoutOutlivesProxyKeepAlive(t *testing.T) {
 	if idle <= cloudflaredKeepAlive {
 		t.Fatalf("ingest idle timeout %v must exceed the proxy keep-alive %v", idle, cloudflaredKeepAlive)
 	}
+}
+
+// passThrough stands in for the pre-auth limiter where a test is about
+// something else.
+func passThrough(next http.Handler) http.Handler { return next }
+
+// Security audit 2026-12 (O-2): on the public ingest group the pre-auth
+// limiter runs BEFORE the API-key middleware, so a junk-key flood from one
+// address stops reaching the key lookup (two Nucleus queries) once the
+// address's budget is spent.
+func TestIngestPreAuthLimitRunsBeforeKeyLookup(t *testing.T) {
+	lookups := 0
+	countingKey := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lookups++
+			neutron.WriteError(w, r, neutron.ErrUnauthorized("auth: invalid api key"))
+		})
+	}
+	app := neutron.New(neutron.WithMiddleware(ingest.RequestInfoMiddleware(nil)))
+	r := app.Router()
+	preAuth := ingest.NewPreAuthLimiter(3, 0).Middleware
+	g := r.Group("/api/v1", ingestMiddleware(preAuth, countingKey, ingest.NewRateLimiter(1000, time.Second, 1000), 10*time.Second)...)
+	g.HandleFunc("POST /events", func(w http.ResponseWriter, r *http.Request) {})
+	h := ingestOnly(app.Handler())
+
+	var last *httptest.ResponseRecorder
+	for i := 0; i < 40; i++ {
+		req := corsPost("/api/v1/events", "obs_junk", `{}`)
+		req.RemoteAddr = "203.0.113.50:4000"
+		last = httptest.NewRecorder()
+		h.ServeHTTP(last, req)
+	}
+	if lookups != 6 { // burst = 2x the per-IP rate
+		t.Fatalf("key lookups = %d for 40 junk requests, want 6", lookups)
+	}
+	assertCORS(t, "pre-auth refusal", last, http.StatusTooManyRequests)
 }

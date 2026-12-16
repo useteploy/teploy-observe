@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/useteploy/teploy-observe/internal/auth"
 	"github.com/useteploy/teploy-observe/internal/authguard"
 	obserrors "github.com/useteploy/teploy-observe/internal/errors"
 	"github.com/useteploy/teploy-observe/internal/ingest"
@@ -24,12 +23,12 @@ import (
 // preflight.
 func registerSentryRoutes(r interface {
 	Handle(pattern string, handler http.Handler)
-}, authSvc *auth.AuthService, buf *obserrors.ErrorBuffer, limiter *ingest.RateLimiter, logger *slog.Logger, mw func(http.Handler) http.Handler) {
+}, keys *authguard.Guard, buf *obserrors.ErrorBuffer, limiter *ingest.RateLimiter, logger *slog.Logger, mw func(http.Handler) http.Handler) {
 	if mw == nil {
 		mw = func(h http.Handler) http.Handler { return h }
 	}
 	h := &sentrycompat.Handler{
-		Keys:       authguard.New(authSvc, authguard.Config{}),
+		Keys:       keys,
 		Sink:       buf,
 		Limiter:    limiter,
 		Logger:     logger,

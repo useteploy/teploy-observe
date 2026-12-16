@@ -99,3 +99,48 @@ func TestSiteIDContext_Missing(t *testing.T) {
 		t.Errorf("expected empty site_id, got %s", gotSite)
 	}
 }
+
+// Security audit 2026-12 (O-7): the dashboard and ingest listeners trust
+// different proxies; a client on the dashboard listener inside the ingest
+// tunnel's range cannot pick its IP with X-Forwarded-For.
+func TestRequestInfoPerListenerTrust(t *testing.T) {
+	ingestProxy := ParseTrustedProxies("100.64.0.10")
+	var got string
+	h := RequestInfoMiddlewarePerListener(nil, ingestProxy, func(r *http.Request) bool {
+		return r.Header.Get("X-Test-Ingest") == "1"
+	})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = ClientIPFromContext(r.Context())
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.RemoteAddr = "100.64.0.10:4444"
+	req.Header.Set("X-Forwarded-For", "198.51.100.77")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got != "100.64.0.10" {
+		t.Fatalf("dashboard listener honored XFF: %q", got)
+	}
+	req.Header.Set("X-Test-Ingest", "1")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got != "198.51.100.77" {
+		t.Fatalf("ingest listener ignored its proxy's XFF: %q", got)
+	}
+	// Another tailnet address is not the proxy, even on the ingest listener.
+	req.RemoteAddr = "100.64.0.11:4444"
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	if got != "100.64.0.11" {
+		t.Fatalf("non-proxy peer chose its IP: %q", got)
+	}
+}
+
+func TestBroadTrustedProxies(t *testing.T) {
+	got := BroadTrustedProxies(ParseTrustedProxies("10.0.0.0/8,172.16.0.0/12,100.64.0.0/10,127.0.0.1/32,127.0.0.0/8,192.168.1.0/24,100.83.1.2,fd00::/8,fd00::1/128"))
+	want := []string{"10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10", "fd00::/8"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}

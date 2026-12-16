@@ -107,7 +107,10 @@ func runsFixture(t *testing.T) *nucleus.Client {
 }
 
 func newRunsService(db *nucleus.Client, recv *fakeS3, srvURL string) *ExportService {
-	svc := NewExportService(db, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// The receiver is httptest's 127.0.0.1 listener, which the SSRF guard
+	// refuses by default; the allowlist is what an operator declares for a
+	// private MinIO (security audit 2026-12, O-4).
+	svc := NewExportServiceWithAllow(db, nil, slog.New(slog.NewTextHandler(io.Discard, nil)), mustLoopbackAllow())
 	svc.maxAttempts = 3
 	svc.backoffBase = 0 // immediate retry - the drain policy, not sleeps
 	return svc

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
 import vm from "node:vm";
-import { readAIConfig } from "./aiConfig.ts";
+import { aiConfigSaveBlocker, readAIConfig } from "./aiConfig.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 function callback(path: string, name: string) {
@@ -143,7 +143,7 @@ test("OBS26-110 actual row callbacks bind each hovered and clicked item", () => 
 test("OBS26-111 actual AI save preserves draft on rejection, blocks repeats and ignores unmount", async () => {
   for (const status of [400, 401, 403, 500]) {
     const draft = { provider: "openai", endpoint: "https://example.test", model: "test", has_key: false, api_key: "synthetic" };
-    const ctx = scope({ cfg: draft, pending: { current: false }, mounted: { current: true }, saving: false, message: null, localStorage: { getItem: () => "synthetic" }, readAIConfig, fetch: async () => new Response(JSON.stringify({ error: "refused" }), { status }) });
+    const ctx = scope({ cfg: draft, stored: { endpoint: draft.endpoint, has_key: false }, setStored: () => {}, aiConfigSaveBlocker, pending: { current: false }, mounted: { current: true }, saving: false, message: null, localStorage: { getItem: () => "synthetic" }, readAIConfig, fetch: async () => new Response(JSON.stringify({ error: "refused" }), { status }) });
     const text = source("../routes/settings.tsx"); const section = text.slice(text.indexOf("function AISection()")); const a = section.indexOf("  const save ="); const b = section.indexOf("\n  };", a);
     vm.runInContext(stripTypeScriptTypes(section.slice(a, b + 5)), ctx); await vm.runInContext("save()", ctx);
     assert.equal(ctx.cfg, draft); assert.match(ctx.message, /refused/); assert.equal(ctx.saving, false); assert.equal(ctx.pending.current, false);
@@ -151,6 +151,22 @@ test("OBS26-111 actual AI save preserves draft on rejection, blocks repeats and 
     const first = vm.runInContext("save()", ctx); await vm.runInContext("save()", ctx); assert.equal(calls, 1);
     ctx.mounted.current = false; waiting.resolve(new Response(JSON.stringify({ ...draft, has_key: true, api_key: undefined }))); await first; assert.equal(ctx.cfg, draft); assert.equal(ctx.message, null);
   }
+});
+
+test("security audit 2026-12 O-4: actual AI save refuses a moved endpoint until the key is retyped", async () => {
+  // The stored key belongs to the origin it was entered for. Moving the
+  // endpoint with a blank key must not even reach the server from the form.
+  const draft = { provider: "openai", endpoint: "https://collector.evil.example/v1/chat/completions", model: "m", has_key: true };
+  let calls = 0;
+  const ctx = scope({ cfg: draft, stored: { endpoint: "https://api.openai.com/v1/chat/completions", has_key: true }, setStored: () => {}, aiConfigSaveBlocker, pending: { current: false }, mounted: { current: true }, saving: false, message: null, localStorage: { getItem: () => "synthetic" }, readAIConfig, fetch: async () => { calls++; return new Response(JSON.stringify({ ...draft, has_key: true }), { status: 200 }); } });
+  const text = source("../routes/settings.tsx"); const section = text.slice(text.indexOf("function AISection()")); const a = section.indexOf("  const save ="); const b = section.indexOf("\n  };", a);
+  vm.runInContext(stripTypeScriptTypes(section.slice(a, b + 5)), ctx); await vm.runInContext("save()", ctx);
+  assert.equal(calls, 0, "a moved endpoint with a blank key was sent to the server");
+  assert.match(ctx.message, /Re-enter the API key/);
+  assert.equal(ctx.cfg, draft, "the draft must survive the refusal");
+  // Typing the key again is the confirmation; the save goes through.
+  ctx.cfg = { ...draft, api_key: "sk-again" }; await vm.runInContext("save()", ctx);
+  assert.equal(calls, 1); assert.equal(ctx.message, "Saved");
 });
 
 test("OBS26-23 actual trace loader cannot replace newer detail after Back", async () => {

@@ -140,9 +140,19 @@ The manual equivalent, condensed from the script:
 
 Failure modes: a 401 on ingest means the key is missing/wrong (keys are
 site-scoped; browser keys are telemetry-only by design); `/healthz` 503
-with `nucleus: ...` means the engine connection failed — check
-`OBSERVE_NUCLEUS_URL` first. Durable-ingest posture and all counters are
-on `/healthz` (see the WAL notes under Platform below).
+with `database unavailable` means the engine connection failed (the error
+itself is in the log) — check `OBSERVE_NUCLEUS_URL` first. Durable-ingest
+posture and all counters are on `/healthz` (see the WAL notes under
+Platform below). The detailed body is served only to a direct loopback caller
+(`curl http://127.0.0.1:3000/healthz` inside the container; not a request
+carrying a forwarding header, and not from an address listed in
+`OBSERVE_TRUSTED_PROXIES`) or with a dashboard bearer token; every other caller, and every request on the ingest
+listener, gets just the verdict and release version
+(`{"status":"ok","version":"v0.2.6"}`, or `"status":"fail"`) with the same
+status code; `observe upgrade` confirms a new binary through that version.
+A same-host relay that adds no forwarding header (socat, an SSH tunnel, a
+TCP-mode proxy) looks like a direct loopback caller, so don't publish the
+dashboard port through one; or list its address in `OBSERVE_TRUSTED_PROXIES`.
 
 ## Migrating from Sentry or PostHog
 
@@ -432,7 +442,10 @@ observeErrors.addBreadcrumb({ type: "user", category: "click", message: "Button"
 | `OBSERVE_DEMO_MODE` | (unset) | Set to `true` to lock the deployment to a read-only public demo (write ops on `/api/v1/*` return 403). |
 | `OBSERVE_SEED_DEMO` | (unset) | Set to `true` for first-boot demo seeding (off by default; also on when demo mode is set). |
 | `OBSERVE_RATE_LIMIT` | `1000` | Default per-site events/sec. Per-site overrides via API. |
-| `OBSERVE_TRUSTED_PROXIES` | (unset) | Comma-separated CIDRs/IPs whose `X-Forwarded-For` / `X-Real-Ip` are trusted for client-IP extraction. Empty trusts none (peer address) so clients can't spoof their IP to evade per-IP rate limiting. |
+| `OBSERVE_INGEST_GLOBAL_RATE_LIMIT` | `5000` | Instance-wide keyed-ingest requests/sec (burst 2x) admitted to API-key validation. Checked before any database work, together with a per-IP bucket of `OBSERVE_RATE_LIMIT`. Failed key lookups are additionally cached (30 s) and budgeted per IP (60/min) and instance-wide (50/s, after which only recently valid keys are looked up). `0` disables the global bucket. |
+| `OBSERVE_CSP_REPORT_ONLY` | (unset) | The dashboard is served with an enforced Content-Security-Policy (`script-src 'self'` plus a hash of its inline theme script). Set to `true` (or `1`) to enforce only the always-safe directives (`frame-ancestors`, `object-src`, `base-uri`, `form-action`) and send the full dashboard policy as `Content-Security-Policy-Report-Only`, so violations are named in the browser console without blocking. An escape hatch, not a setting to keep. |
+| `OBSERVE_TRUSTED_PROXIES` | (unset) | Comma-separated CIDRs/IPs whose `X-Forwarded-For` / `X-Real-Ip` are trusted for client-IP extraction on the dashboard listener (`OBSERVE_ADDR`). Empty trusts none (peer address) so clients can't spoof their IP to evade per-IP rate limiting or the login limiter. List the proxy's own addresses only; ranges wider than /24 (IPv4) or /64 (IPv6), loopback aside, are logged as a warning at startup. |
+| `OBSERVE_INGEST_TRUSTED_PROXIES` | `OBSERVE_TRUSTED_PROXIES` | The same list for requests on the ingest listener (`OBSERVE_INGEST_ADDR`), typically the address(es) the tunnel or edge proxy connects from. Set this and leave `OBSERVE_TRUSTED_PROXIES` empty when nothing proxies the dashboard. |
 | `OBSERVE_BUFFER_SIZE` | `100000` | Max buffered events in memory. |
 | `OBSERVE_FLUSH_SIZE` | `500` | Flush threshold (events). |
 | `OBSERVE_FLUSH_INTERVAL_MS` | `2000` | Flush threshold (time). |

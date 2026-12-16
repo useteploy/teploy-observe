@@ -236,7 +236,9 @@ func (h *Handler) serve(w http.ResponseWriter, r *http.Request, legacyStore bool
 		fail(w, http.StatusUnauthorized, "invalid key")
 		return
 	}
-	if !auth.HasScope(validated.Scopes, auth.ScopeTelemetry) {
+	// Stock Sentry browser SDKs post here with the DSN key from the page, so
+	// a browser key (security audit 2026-12, O-6) is accepted too.
+	if !auth.HasScope(validated.Scopes, auth.ScopeTelemetry) && !auth.HasScope(validated.Scopes, auth.ScopeBrowser) {
 		fail(w, http.StatusForbidden, "key lacks the telemetry capability")
 		return
 	}

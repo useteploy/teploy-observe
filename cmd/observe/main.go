@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +30,7 @@ import (
 	"github.com/useteploy/teploy-observe/internal/aiquery"
 	"github.com/useteploy/teploy-observe/internal/audit"
 	"github.com/useteploy/teploy-observe/internal/auth"
+	"github.com/useteploy/teploy-observe/internal/authguard"
 	"github.com/useteploy/teploy-observe/internal/backup"
 	"github.com/useteploy/teploy-observe/internal/cohorts"
 	"github.com/useteploy/teploy-observe/internal/config"
@@ -76,11 +80,46 @@ import (
 	"github.com/useteploy/teploy-observe/internal/views"
 )
 
-// Build metadata is injected by GoReleaser.
+// Build metadata is injected by GoReleaser (and by the Dockerfile's build
+// args). A plain `go build` leaves the defaults.
 var (
 	version = "dev"
 	commit  = "unknown"
 )
+
+// reportedCommit is the commit /healthz reports. Release builds carry it
+// through ldflags. A plain `go build` in a checkout does not, but Go stamps
+// the binary with the VCS revision itself, so that is used (security audit
+// 2026-12, O-1: from-source builds answered "unknown", and an operator
+// could not tell which commit was running). A modified tree is marked.
+func reportedCommit() string {
+	if commit != "unknown" {
+		return commit
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return commit
+	}
+	rev, modified := "", false
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return commit
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return rev
+}
 
 // otlpMaxBodyBytes caps a single OTLP export request. Higher than the 2 MiB
 // analytics-event cap because a legitimate span/metric/log batch is larger,
@@ -485,6 +524,12 @@ func main() {
 	aiSvc := aiquery.NewService(db, logger)
 	aiSchema := aiquery.NewSchemaCard(db)
 	scheduledExportSvc := jobs.NewExportService(db, explorerSvc, logger)
+	// Security audit 2026-12 (O-4): both clients now go through the SSRF
+	// guard. A destination saved before the guard, on a private network the
+	// operator has not allowlisted, would start failing at its next use; say
+	// so at boot instead.
+	aiSvc.WarnRefusedEndpoint(ctx)
+	scheduledExportSvc.WarnRefusedDestinations(ctx)
 	// Audit chain keys (F46). One signer, resolved in order:
 	// OBSERVE_AUDIT_KEY (dedicated, base64 >=32 bytes), the persistent
 	// generated key file (data/audit.key — every install's chain is keyed
@@ -617,6 +662,16 @@ func main() {
 	// so the lifecycle hook below can close over both — the handler is built at
 	// OnStart, once every route is registered.
 	var ingestSrv *http.Server
+	// Security audit 2026-12 (O-7): X-Forwarded-For is honored per listener,
+	// and a range wide enough to hold ordinary clients is called out loudly.
+	dashboardProxies := ingest.ParseTrustedProxies(cfg.TrustedProxies)
+	ingestProxies := ingest.ParseTrustedProxies(cfg.IngestTrustedProxies)
+	for name, nets := range map[string][]*net.IPNet{"OBSERVE_TRUSTED_PROXIES": dashboardProxies, "OBSERVE_INGEST_TRUSTED_PROXIES": ingestProxies} {
+		if broad := ingest.BroadTrustedProxies(nets); len(broad) > 0 {
+			logger.Warn("trusted-proxy ranges are broad: every address in them can set X-Forwarded-For and choose its own client IP (rate limits, login lockout, audit). List only the proxy's own addresses.",
+				"env", name, "ranges", strings.Join(broad, ","))
+		}
+	}
 	bgWorkers := jobs.NewWorkerGroup(logger)
 	var app *neutron.App
 	app = neutron.New(
@@ -799,7 +854,7 @@ func main() {
 		// OTLP/gRPC receiver (OBSERVE_OTLP_GRPC_ADDR, default off); configured
 		// below once its dependencies exist. See otlpgrpc_wiring.go.
 		neutron.WithLifecycle(otlpGRPCHook(logger)),
-		neutron.WithMiddleware(ingest.RequestInfoMiddleware(ingest.ParseTrustedProxies(cfg.TrustedProxies))),
+		neutron.WithMiddleware(ingest.RequestInfoMiddlewarePerListener(dashboardProxies, ingestProxies, viaIngestListener)),
 		neutron.WithMiddleware(queryRefusalMetadata),
 		neutron.WithMiddleware(securityHeadersMiddleware(strings.HasPrefix(cfg.PublicURL, "https://"))),
 		neutron.WithMiddleware(config.DemoModeMiddleware(cfg.DemoMode)),
@@ -826,8 +881,13 @@ func main() {
 	// --- Auth API (public) ---
 	// IP-keyed rate limit on login throttles password brute-force (10/min/IP).
 	loginLimiter := ingest.NewRateLimiter(10, time.Minute, 10)
-	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware)
-	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc),
+	loginDevices := newLoginDeviceCookies(cfg.JWTSecret, strings.HasPrefix(cfg.PublicURL, "https://"), authSvc.LoginDeviceStamp)
+	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware, loginDevices.Middleware)
+	// Plus a per-account progressive delay (5 free failures, then 1 s,
+	// 2 s, 4 s ... up to 15 min) that no choice of client IP can reset
+	// (security audit 2026-12, O-7); a browser holding a device cookie for
+	// the account is exempt from it (login_device.go).
+	neutron.Post(loginGroup, "/auth/login", loginHandler(authSvc, auditSvc, newAccountLoginLimiter(5, 15*time.Minute), loginDevices),
 		neutron.WithTags("auth"),
 		neutron.WithSummary("Login and receive JWT token"),
 	)
@@ -837,7 +897,32 @@ func main() {
 		rateLimit = 1000
 	}
 	rateLimiter := ingest.NewRateLimiter(rateLimit, time.Second, rateLimit*2)
-	configureOTLPGRPC(logger, authSvc, rateLimiter, traceIngest, metricsSvc, logSvc)
+	// Security audit 2026-12 (O-2): one key guard (negative cache, per-IP and
+	// instance-wide failed-lookup budgets) shared by every keyed ingest path,
+	// and a pre-auth per-IP + global request budget in front of the lookup.
+	keyGuard := authguard.New(authSvc, authguard.Config{Index: authSvc})
+	// The unrevoked key hashes live in memory: loaded now, every 30 s, and
+	// again whenever a key is minted or revoked. Junk keys are then refused
+	// without a lookup and valid keys are never shed by the failure budget.
+	authSvc.OnAPIKeysChanged(func(c context.Context) {
+		c, cancel := context.WithTimeout(c, 10*time.Second)
+		defer cancel()
+		keyGuard.KeysChanged(c)
+	})
+	go keyGuard.RunIndex(context.Background(), 30*time.Second, func(err error) {
+		logger.Warn("api key index refresh failed; unknown keys fall back to the lookup budget", "err", err)
+	})
+	preAuthLimiter := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit)
+	preAuthLimiter.KnownKey = func(req *http.Request) (string, bool) {
+		key := strings.TrimSpace(req.Header.Get("X-API-Key"))
+		if !keyGuard.KnownGood(key) {
+			return "", false
+		}
+		h := sha256.Sum256([]byte(key))
+		return hex.EncodeToString(h[:8]), true
+	}
+	preAuth := preAuthLimiter.Middleware
+	configureOTLPGRPC(logger, keyGuard, rateLimiter, traceIngest, metricsSvc, logSvc)
 	// Hydrate per-site caps from the sites table so the first ingest after
 	// a restart honors admin overrides.
 	if caps, err := siteSvc.ListRatelimits(ctx); err == nil {
@@ -849,14 +934,19 @@ func main() {
 	} else {
 		logger.Warn("could not load per-site ratelimits", "err", err)
 	}
+	// A known key gets the largest site cap per (key, /64) before auth,
+	// clamped to a quarter of the global pre-auth rate. Caps raised later
+	// take effect after a restart; the post-auth per-site limiter follows
+	// them at once.
+	preAuthLimiter.SetKnownKeyRate(rateLimiter.MaxSiteCap())
 	r.HandleFunc("OPTIONS /api/v1/{path...}", ingestPreflight)
-	apiKeyMW := auth.APIKeyAuthMiddleware(authSvc)
+	apiKeyMW := auth.APIKeyAuthMiddleware(keyGuard)
 	// Every public ingest route is bounded by ingestDeadline (see
 	// ingest.Deadline): a Nucleus stall answers 503 + Retry-After well inside
 	// the ingest listener's WriteTimeout instead of a killed connection.
 	ingestDeadline := ingest.Deadline(cfg.IngestDeadline, 5*time.Second)
-	registerSentryRoutes(r, authSvc, errorBuf, rateLimiter, logger, ingestDeadline)
-	ingestGroup := r.Group("/api/v1", ingestMiddleware(apiKeyMW, rateLimiter, cfg.IngestDeadline)...)
+	registerSentryRoutes(r, keyGuard, errorBuf, rateLimiter, logger, ingestDeadline)
+	ingestGroup := r.Group("/api/v1", ingestMiddleware(preAuth, apiKeyMW, rateLimiter, cfg.IngestDeadline)...)
 	neutron.Post(ingestGroup, "/events", ingest.Handler(buf, cfg.SessionSalt, siteSvc),
 		neutron.WithTags("ingest"),
 		neutron.WithSummary("Ingest analytics event"),
@@ -1219,7 +1309,7 @@ func main() {
 	// ingest endpoint; the implementation just never actually required one.
 	// apiKeyMW resolves site_id from the validated key (never from the
 	// request body) exactly like the analytics/OTLP ingest routes do.
-	r.Handle("POST /api/v1/infra/report", ingestDeadline(apiKeyMW(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	r.Handle("POST /api/v1/infra/report", ingestDeadline(preAuth(apiKeyMW(rateLimiter.Middleware(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		// Audit F22: this route is registered on the root router, so it does
 		// not inherit the ingest group's 2 MiB BodyLimit — bound it here,
@@ -1246,7 +1336,7 @@ func main() {
 			return
 		}
 		fmt.Fprintf(w, `{"ok":true}`)
-	}))))
+	}))))))
 	infraGroup := r.Group("/api/v1/infra", jwtMW)
 	neutron.Get(infraGroup, "/hosts", infraHostsHandler(infraSvc),
 		neutron.WithTags("infra"), neutron.WithSummary("List monitored hosts"))
@@ -1273,7 +1363,7 @@ func main() {
 	// standard OTLP exporters require the exact /v1/<signal> path — and so
 	// previously inherited none of the group's middleware.
 	otlpChain := func(h http.Handler) http.Handler {
-		return ingestDeadline(apiKeyMW(rateLimiter.Middleware(boundedRequestBody(otlpMaxBodyBytes)(h))))
+		return ingestDeadline(preAuth(apiKeyMW(rateLimiter.Middleware(boundedRequestBody(otlpMaxBodyBytes)(h)))))
 	}
 	otlpHandler := tracing.NewOTLPHandler(traceIngest)
 	r.Handle("POST /v1/traces", otlpChain(otlpHandler))
@@ -1397,8 +1487,8 @@ func main() {
 	// Public flag SDK endpoint: generous per-site/IP cap (60/min) for the
 	// browser evaluation path.
 	flagEvalLimiter := ingest.NewRateLimiter(60, time.Minute, 120)
-	r.HandleFunc("POST /api/v1/flags/evaluate", flagEvaluateHandler(flagSvc, flagEvalLimiter, authSvc.ValidateAPIKey))
-	r.Handle("GET /api/v1/flags/config", flagConfigRoute(apiKeyMW, rateLimiter.Middleware, flagSvc))
+	r.HandleFunc("POST /api/v1/flags/evaluate", flagEvaluateHandler(flagSvc, flagEvalLimiter, keyGuard.ValidateAPIKey))
+	r.Handle("GET /api/v1/flags/config", preAuth(flagConfigRoute(apiKeyMW, rateLimiter.Middleware, flagSvc)))
 
 	// --- Experiments (JWT auth; editor+ writes) ---
 	expGroup := r.Group("/api/v1/experiments", jwtMW)
@@ -1623,7 +1713,33 @@ func main() {
 		neutron.WithTags("links"), neutron.WithSummary("List tracked links"))
 	neutron.Post(linkEditor, "", createLinkHandler(linkSvc),
 		neutron.WithTags("links"), neutron.WithSummary("Create tracked link"))
-	// Public redirect (no auth)
+	// Public redirect and pixel (no auth). Security audit 2026-12 (O-3) and
+	// review item 4: slugs resolve from an in-memory index (refreshed every
+	// minute, CreateLink adds at once), so a known link always redirects.
+	// Budgets apply to database work only: a lookup for a slug the index
+	// lacks, and recording a hit. The pixel records under its own, larger
+	// per-IP budget - mail image proxies fetch for many recipients from a
+	// few addresses.
+	clientAddr := func(req *http.Request) string {
+		if ip := ingest.ClientIPFromContext(req.Context()); ip != "" {
+			return ip
+		}
+		ip, _, _ := net.SplitHostPort(req.RemoteAddr)
+		return ip
+	}
+	budget := func(perIPPerMin, globalPerSec int, name string) func(*http.Request) bool {
+		perIP := ingest.NewRateLimiter(perIPPerMin, time.Minute, perIPPerMin)
+		global := ingest.NewRateLimiter(globalPerSec, time.Second, globalPerSec*2)
+		return func(req *http.Request) bool {
+			return perIP.Allow("", clientAddr(req)) && global.Allow("\x00"+name, "")
+		}
+	}
+	linkSvc.AllowLookup = budget(60, 50, "link-lookup")
+	linkSvc.AllowClick = budget(60, 200, "link-click")
+	linkSvc.AllowPixel = budget(600, 200, "link-pixel")
+	go linkSvc.RunIndex(context.Background(), time.Minute, func(err error) {
+		logger.Warn("tracked-link index refresh failed; unknown slugs fall back to budgeted lookups", "err", err)
+	})
 	r.HandleFunc("GET /l/{slug}", linkSvc.ClickHandler())
 	// Tracking pixel (no auth)
 	r.HandleFunc("GET /t/pixel.gif", linkSvc.PixelHandler())
@@ -1646,11 +1762,18 @@ func main() {
 		os.Exit(1)
 	}
 	// --- Health check ---
-	r.HandleFunc("GET /healthz", func(w http.ResponseWriter, req *http.Request) {
+	// Security audit 2026-12 (O-5): the detailed JSON below (versions, disk,
+	// WAL, queue and budget internals) is served only to internal callers -
+	// a loopback peer (container healthcheck, `observe upgrade`) or a signed-in
+	// dashboard session. Everyone else, and every request on the public
+	// ingest listener, gets {"status":"ok"} / {"status":"fail"} with the same
+	// status code. The database error itself is logged, never returned.
+	healthDetailed := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, err := db.SQL().Exec(req.Context(), "SELECT 1")
 		if err != nil {
-			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+			logger.Warn("healthz: database probe failed", "err", err)
+			writeJSONError(w, http.StatusServiceUnavailable, "database unavailable")
 			return
 		}
 		failures := readinessFailures(walDegraded, errorWalDegraded, buf.WorkerErr(), errorBuf.WorkerErr(), queueError(eventsQ), queueError(errorsQ), errorBuf.Stats().FlushFailing)
@@ -1668,7 +1791,7 @@ func main() {
 		// supervisor in the shipped deployment consumes it.
 		health := map[string]any{
 			"version":    version,
-			"commit":     commit,
+			"commit":     reportedCommit(),
 			"durability": durability,
 		}
 		// O01 (ADR §5.10): the errors counter block — independent counts
@@ -1736,9 +1859,11 @@ func main() {
 			writeJSONError(w, http.StatusServiceUnavailable, "telemetry pipeline degraded: "+durability)
 			return
 		}
+		health["key_guard"] = keyGuard.Stats()
 		health["status"] = "ok"
 		_ = json.NewEncoder(w).Encode(health)
 	})
+	r.Handle("GET /healthz", healthzRoute(healthDetailed, jwtMW, version, dashboardProxies))
 	r.Handle("GET /assets/", http.FileServer(http.FS(uiSub)))
 
 	// The tab icon sits at the build root, not under /assets/, so it needs its
@@ -2388,12 +2513,55 @@ type loginResponse struct {
 	Token string `json:"token"`
 }
 
-func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service) neutron.HandlerFunc[loginInput, loginResponse] {
+// passwordLoginer is what loginHandler needs from *auth.AuthService (an
+// interface so the handler can be tested without a store).
+type passwordLoginer interface {
+	Login(ctx context.Context, username, password string) (string, error)
+}
+
+func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *accountLoginLimiter, devices *loginDeviceCookies) neutron.HandlerFunc[loginInput, loginResponse] {
 	return func(ctx context.Context, input loginInput) (loginResponse, error) {
 		if input.Username == "" || input.Password == "" {
 			return loginResponse{}, neutron.ErrBadRequest("username and password required")
 		}
+		// Check and charge in one step, before bcrypt (see Begin): when the
+		// account's delay expires only one concurrent attempt goes through.
+		var charge loginCharge
+		// A browser that signed in to this account before (a device cookie
+		// valid for its current credential) is not subject to the
+		// per-account delay, so someone guessing the admin's password
+		// cannot keep the admin out. Its own wrong passwords are counted
+		// per device; past the limit it takes the per-account path too.
+		ld := loginDeviceFrom(ctx)
+		var deviceID string
+		var trustedDevice bool
+		if ld != nil {
+			deviceID, trustedDevice = devices.trust(ctx, ld.presented, input.Username)
+		}
+		if accounts != nil && !trustedDevice {
+			var wait time.Duration
+			if wait, charge = accounts.Begin(input.Username); wait > 0 {
+				return loginResponse{}, neutron.ErrRateLimited(fmt.Sprintf("too many failed sign-in attempts for this account; try again in %d s", int(wait.Seconds()+0.999)))
+			}
+		}
 		token, err := authSvc.Login(ctx, input.Username, input.Password)
+		// A store outage is not a wrong password: the charge is handed back
+		// and the caller is told to retry.
+		unavailable := errors.Is(err, auth.ErrAuthUnavailable)
+		if accounts != nil {
+			switch {
+			case unavailable:
+				accounts.Refund(charge)
+			case err == nil:
+				accounts.Succeeded(input.Username)
+			}
+		}
+		if trustedDevice && unavailable {
+			devices.refund(deviceID)
+		}
+		if err == nil && ld != nil {
+			ld.issue = devices.succeeded(ctx, deviceID, input.Username)
+		}
 		// Best-effort audit: record who attempted to log in and whether it
 		// succeeded. A failed audit write must never block (or fail) a login,
 		// so the error is intentionally dropped. R42 (round 4): the resolved
@@ -2417,6 +2585,9 @@ func loginHandler(authSvc *auth.AuthService, auditSvc *audit.Service) neutron.Ha
 			UserAgent: ua,
 		}); aer != nil {
 			slog.Warn("login audit write failed", "action", "auth.login", "err", aer)
+		}
+		if unavailable {
+			return loginResponse{}, neutron.ErrServiceUnavailable("sign-in is temporarily unavailable; try again shortly")
 		}
 		if err != nil {
 			return loginResponse{}, neutron.ErrUnauthorized("invalid credentials")
@@ -2634,8 +2805,11 @@ type createAPIKeyInput struct {
 	SiteID string `path:"site_id"`
 	Label  string `json:"label"`
 	// Scopes selects the key's capabilities (R07, round 4): "telemetry"
-	// (default — keyed ingest) and/or "publish" (source-map upload, the
-	// CI-only capability). Omitted = telemetry-only.
+	// (default — every keyed ingest route; a SERVER key that must stay off
+	// public pages) and/or "publish" (source-map upload, the CI-only
+	// capability), or exactly ["browser"] for the key embedded in pages
+	// (security audit 2026-12, O-6): page telemetry only. Omitted =
+	// telemetry-only.
 	Scopes []string `json:"scopes"`
 }
 
@@ -3697,6 +3871,10 @@ func aiConfigGetHandler(svc *aiquery.Service) http.HandlerFunc {
 	}
 }
 
+// aiConfigPutHandler saves the LLM connection settings. A refusal for what
+// the admin asked for — an endpoint the SSRF guard would only ever block, or
+// a moved endpoint with the key left blank (security audit 2026-12, O-4) —
+// is a 400 with the reason, not a 500: the form shows it.
 func aiConfigPutHandler(svc *aiquery.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var input aiquery.Config
@@ -3705,6 +3883,10 @@ func aiConfigPutHandler(svc *aiquery.Service) http.HandlerFunc {
 			return
 		}
 		if err := svc.SetConfig(r.Context(), input); err != nil {
+			if errors.Is(err, aiquery.ErrKeyRequired) || errors.Is(err, aiquery.ErrInvalidEndpoint) {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -6081,6 +6263,7 @@ func writeJSONError(w http.ResponseWriter, status int, message string) {
 // layer and it set nothing). Set-if-absent: handler-specific policies
 // (the share pages' R30 cache/referrer set, the replay CSP) win.
 func securityHeadersMiddleware(hsts bool) neutron.Middleware {
+	cspReportOnly := cspReportOnlyFromEnv()
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h := w.Header()
@@ -6095,6 +6278,18 @@ func securityHeadersMiddleware(hsts bool) neutron.Middleware {
 			}
 			if hsts && h.Get("Strict-Transport-Security") == "" {
 				h.Set("Strict-Transport-Security", "max-age=31536000")
+			}
+			// Content-Security-Policy (security audit 2026-12, D-4): the
+			// dashboard policy on the SPA, the always-safe directives on the
+			// API and the third-party surfaces - see
+			// content_security_policy.go. A handler that sets its own policy
+			// (the replay asset proxy) replaces this one.
+			enforced, reportOnly := contentSecurityPolicies(r.URL.Path, cspReportOnly)
+			if h.Get("Content-Security-Policy") == "" {
+				h.Set("Content-Security-Policy", enforced)
+			}
+			if reportOnly != "" && h.Get("Content-Security-Policy-Report-Only") == "" {
+				h.Set("Content-Security-Policy-Report-Only", reportOnly)
 			}
 			next.ServeHTTP(w, r)
 		})

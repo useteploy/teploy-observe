@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"log/slog"
@@ -37,6 +38,9 @@ type AuthService struct {
 	// revocation. A process-wide mutex is the documented single-writer
 	// mitigation; observe runs one instance per database.
 	credentialMu sync.Mutex
+	// keysChanged (OnAPIKeysChanged) runs after an API key is minted or
+	// revoked, so an in-memory key index can reload.
+	keysChanged func(context.Context)
 }
 
 // Principals exposes the shared principal store so services that manage user
@@ -274,6 +278,11 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (str
 		// user doesn't exist, so the response time doesn't leak username
 		// existence.
 		checkPassword(password, missHash())
+		if err != nil {
+			// The store could not answer: not a wrong password, so the
+			// caller must not count it against the account.
+			return "", fmt.Errorf("%w: %w", ErrAuthUnavailable, err)
+		}
 		return "", fmt.Errorf("auth: invalid credentials")
 	}
 
@@ -283,6 +292,25 @@ func (s *AuthService) Login(ctx context.Context, username, password string) (str
 	s.upgradeHash(ctx, p.ID, p.PasswordHash, password)
 
 	return s.GenerateToken(p.ID, p.Username, p.Role, p.TokenVersion)
+}
+
+// LoginDeviceStamp returns a fingerprint of username's current credential:
+// its principal id, token_version and stored password hash. It changes when
+// the password is changed or reset and when the account's sessions are
+// revoked (both bump token_version), so a sign-in device cookie bound to it
+// stops being honoured then. "" with a nil error means no such local
+// account. The value is a digest; it does not reveal the hash.
+func (s *AuthService) LoginDeviceStamp(ctx context.Context, username string) (string, error) {
+	p, err := s.store.LocalByUsername(ctx, username)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrAuthUnavailable, err)
+	}
+	if p == nil {
+		return "", nil
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "observe login device stamp v1\x00%s\x00%d\x00%s", p.ID, p.TokenVersion, p.PasswordHash)
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // upgradeHash rehashes a just-verified password whose stored hash is below

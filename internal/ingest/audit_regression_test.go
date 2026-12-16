@@ -28,20 +28,30 @@ func TestPendingDedupeDoesNotMutateRetryBatch(t *testing.T) {
 	}
 }
 
-func TestSiteCapActivationAtBucketCeilingFailsClosed(t *testing.T) {
-	rl := &RateLimiter{rate: 100, interval: time.Second, burst: 200, siteLimits: make(map[string]int)}
-	rl.buckets = make(map[string]*bucket, maxBuckets)
-	b := &bucket{tokens: 10, rate: 5, cap: 10, lastFill: time.Now()}
-	rl.buckets["site|ip"] = b
-	for i := 0; len(rl.buckets) < maxBuckets; i++ {
-		rl.buckets[time.Unix(int64(i), 0).String()] = b
+// At the bucket ceiling a site cap still takes effect: its aggregate bucket
+// is created by evicting the least recently used one (it used to fail
+// closed, refusing the site entirely), and the table never grows past the
+// ceiling.
+func TestSiteCapActivationAtBucketCeilingStillEnforced(t *testing.T) {
+	rl := NewRateLimiter(100, time.Hour, 200)
+	rl.maxBuckets = 50
+	for i := 0; i < 50; i++ {
+		rl.Allow("", time.Unix(int64(i), 0).String())
 	}
 	rl.SetSiteCap("site", 5)
-	if rl.Allow("site", "ip") {
-		t.Fatal("required aggregate missing but request admitted")
+	admitted := 0
+	for i := 0; i < 40; i++ {
+		if rl.Allow("site", "198.51.100."+string(rune('a'+i%20))) {
+			admitted++
+		}
 	}
-	if b.tokens != 10 {
-		t.Fatal("denial consumed client token")
+	if admitted != 10 { // the site aggregate: 2x the cap, then empty for the hour
+		t.Fatalf("site cap at the ceiling admitted %d, want 10", admitted)
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if len(rl.buckets) > 50 || rl.lru.Len() != len(rl.buckets) {
+		t.Fatalf("buckets=%d lru=%d, ceiling 50", len(rl.buckets), rl.lru.Len())
 	}
 }
 

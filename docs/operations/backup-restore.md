@@ -130,6 +130,15 @@ both ids and the number revoked. It does not touch telemetry keys or share links
 which also came across in the archive and still work against the copy. If it fails
 partway, run it again.
 
+**Restart the server after a restore.** A running server keeps in-memory
+indexes of the database it was started against: the API keys it accepts or
+refuses without a lookup (reloaded every 30 seconds, plus a 30-second cache
+of refused keys) and the tracked-link slugs behind `/l/` and `/t/`
+(reloaded every minute). If the database under a running server is
+replaced by a restored one, start the server again; otherwise wait at
+least a minute before relying on it, during which a restored key can be
+refused and a link the archive does not contain can still redirect.
+
 ## Restore drill (do this before you need it)
 
 Run on a scratch host or a second Compose project, never the live database.

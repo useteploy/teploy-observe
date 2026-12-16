@@ -24,6 +24,13 @@ ref/
 nucleus_data/
 data/
 
+# Local caches: a Go build cache or a node install in the checkout is not a
+# build input, and would ship gigabytes into the build context.
+.gocache/
+.ui-build/
+node_modules/
+**/node_modules/
+
 # Markdown noise
 README.md
 CHANGELOG.md

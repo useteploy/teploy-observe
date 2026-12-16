@@ -60,7 +60,7 @@ func ValidateDestination(raw string, allow Allow) error {
 		ip = net.IPv4(127, 0, 0, 1)
 	}
 	if ip != nil && IsBlockedIPWith(ip, allow) {
-		return fmt.Errorf("url points at non-public address %s, which deliveries are never allowed to reach", u.Hostname())
+		return fmt.Errorf("url points at non-public address %s, which server-side requests are never allowed to reach by default", u.Hostname())
 	}
 	return nil
 }
@@ -204,6 +204,20 @@ func Client(timeout time.Duration) *http.Client {
 // would have extended that trust to every fetcher, including ones whose URL
 // comes from somewhere less deliberate.
 func ClientWithAllow(timeout time.Duration, allow Allow) *http.Client {
+	return &http.Client{
+		Timeout:       timeout,
+		Transport:     Transport(allow),
+		CheckRedirect: CheckRedirect,
+	}
+}
+
+// Transport is the dial-time-guarded transport the clients above use, for a
+// caller that cannot take the whole client: an SDK that needs its own
+// response budget on top, or a body cap underneath. Every connection it
+// opens is checked against the non-public ranges (with the same allow), so
+// wrapping it keeps the guard — as long as the wrapper keeps THIS transport
+// as the base rather than reaching for http.DefaultTransport.
+func Transport(allow Allow) *http.Transport {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	dialer.Control = func(network, address string, _ syscall.RawConn) error {
 		host, _, err := net.SplitHostPort(address)
@@ -215,16 +229,20 @@ func ClientWithAllow(timeout time.Duration, allow Allow) *http.Client {
 		}
 		return nil
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: &http.Transport{DialContext: dialer.DialContext},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("netsafe: too many redirects")
-			}
-			return ValidateURL(req.URL.String())
-		},
+	return &http.Transport{DialContext: dialer.DialContext}
+}
+
+// CheckRedirect is the redirect policy of the guarded clients: at most five
+// hops, and each hop a valid http(s) destination with no userinfo. The new
+// hop is dialled through the guarded transport, so a redirect to a private
+// address is refused at dial time like any other connection. Use it whenever
+// Transport is wrapped, or the wrapper's client would follow redirects with
+// the default (ten-hop, unvalidated) policy.
+func CheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return fmt.Errorf("netsafe: too many redirects")
 	}
+	return ValidateURL(req.URL.String())
 }
 
 // DialControl exposes the dial-time guard for callers that build their own

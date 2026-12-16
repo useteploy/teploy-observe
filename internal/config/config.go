@@ -64,11 +64,23 @@ type Config struct {
 
 	// Rate limiting
 	RateLimit int
+	// IngestGlobalRateLimit is the instance-wide ceiling, in requests per
+	// second (burst 2x), on keyed ingest requests admitted to API-key
+	// validation (OBSERVE_INGEST_GLOBAL_RATE_LIMIT, default 5000; 0 or
+	// less disables it). It runs before any database work, alongside a
+	// per-IP bucket of OBSERVE_RATE_LIMIT (security audit 2026-12, O-2).
+	IngestGlobalRateLimit int
 	// TrustedProxies is a comma-separated list of CIDRs/IPs whose
 	// X-Forwarded-For / X-Real-Ip headers are trusted for client-IP
 	// extraction. Empty (default) means trust none — use the peer address —
 	// so a client can't spoof its IP to evade per-IP rate limiting.
 	TrustedProxies string
+	// IngestTrustedProxies is the same list for requests on the public
+	// ingest listener (OBSERVE_INGEST_TRUSTED_PROXIES). Unset, it falls
+	// back to TrustedProxies. Set it to the tunnel/edge proxy addresses
+	// only, and leave TrustedProxies empty when nothing proxies the
+	// dashboard listener (security audit 2026-12, O-7).
+	IngestTrustedProxies string
 
 	// Auth
 	JWTSecret     string
@@ -98,11 +110,13 @@ func Load() Config {
 		SessionSalt:    envOr("OBSERVE_SESSION_SALT", ""),
 		RateLimit:      1000,
 		TrustedProxies: envOr("OBSERVE_TRUSTED_PROXIES", ""),
-		JWTSecret:      envOr("OBSERVE_JWT_SECRET", ""),
-		AuditKey:       envOr("OBSERVE_AUDIT_KEY", ""),
-		AdminUser:      envOr("OBSERVE_ADMIN_USER", "admin"),
-		AdminPassword:  envOr("OBSERVE_ADMIN_PASSWORD", ""),
-		DemoMode:       envOr("OBSERVE_DEMO_MODE", "") == "true",
+		IngestTrustedProxies: envOr("OBSERVE_INGEST_TRUSTED_PROXIES",
+			envOr("OBSERVE_TRUSTED_PROXIES", "")),
+		JWTSecret:     envOr("OBSERVE_JWT_SECRET", ""),
+		AuditKey:      envOr("OBSERVE_AUDIT_KEY", ""),
+		AdminUser:     envOr("OBSERVE_ADMIN_USER", "admin"),
+		AdminPassword: envOr("OBSERVE_ADMIN_PASSWORD", ""),
+		DemoMode:      envOr("OBSERVE_DEMO_MODE", "") == "true",
 	}
 	var err error
 	set := func(key string, def int, dst *int) {
@@ -131,6 +145,7 @@ func Load() Config {
 	set("OBSERVE_REPLAY_BATCHES_RETENTION_DAYS", 14, &c.ReplayBatchesRetentionDays)
 	set("OBSERVE_DERIVED_OUTBOX_RETENTION_DAYS", 7, &c.DerivedOutboxRetentionDays)
 	set("OBSERVE_RATE_LIMIT", 1000, &c.RateLimit)
+	set("OBSERVE_INGEST_GLOBAL_RATE_LIMIT", 5000, &c.IngestGlobalRateLimit)
 	flushMs := 2000
 	set("OBSERVE_FLUSH_INTERVAL_MS", 2000, &flushMs)
 	if err == nil && (flushMs < 1 || flushMs > 60000) {

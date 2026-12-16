@@ -18,6 +18,16 @@ export interface APIKey {
 export interface APIKeyInfo {
   key_id: string; site_id: string; label: string; created_at: string; revoked: boolean;
   created_by?: string;
+  // The server's capability list: ["browser"] for a key embedded in pages,
+  // ["telemetry"] for a server key, ["publish"] for CI. Absent on very old rows.
+  scopes?: string[];
+}
+
+// How a minted key may be used. Omitted scopes mean a server (telemetry)
+// key on the server; the dashboard always names the kind it wants.
+export interface CreateAPIKeyOptions {
+  label?: string;
+  scopes?: string[];
 }
 
 export interface Webhook {
@@ -60,8 +70,8 @@ export const settingsApi = {
     post<Site>(`${BASE}/sites`, data),
   deleteSite: (siteId: string) =>
     del(`${BASE}/sites/${siteId}`),
-  createAPIKey: (siteId: string) =>
-    post<{ key: string }>(`${BASE}/sites/${siteId}/keys`, {}),
+  createAPIKey: (siteId: string, opts: CreateAPIKeyOptions = {}) =>
+    post<{ key: string }>(`${BASE}/sites/${siteId}/keys`, opts.scopes ? { label: opts.label, scopes: opts.scopes } : {}),
   listAPIKeys: (siteId: string) =>
     get<APIKeyInfo[]>(`${BASE}/sites/${siteId}/keys`),
   revokeAPIKey: (keyId: string) =>

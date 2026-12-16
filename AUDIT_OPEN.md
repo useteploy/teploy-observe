@@ -14,6 +14,86 @@ report lives outside the repo) — remediation record below. Round 4: audit
 passes 1-5) are closed history; their one surviving item is folded into F16
 below.
 
+## Security audit 2026-12 (Observe findings; report lives outside the repo)
+
+Fixed in source on `fix/security-audit-2026-12` (one commit each, titles in
+parentheses), with regression tests:
+
+- O-2 (`fix(ingest): rate-limit keyed ingest before the API-key lookup`):
+  per-IP and instance-wide pre-auth limiter, authguard negative cache and
+  failed-lookup budget on HTTP ingest. Every valid request still
+  re-validates against the store, so revocation stays immediate.
+- O-3 (`fix(links): budget the public pixel and redirect, cap stored
+  headers`): per-IP and global budgets, Referer 2 KiB / UA 512 B caps, 64-bit
+  slugs for new links. Existing 32-bit slugs keep working and stay
+  enumerable until those links are re-created.
+- O-5 (`fix(health): public /healthz answers only ok/fail`).
+- O-7 (`fix(auth): per-listener trusted proxies and a per-account login
+  budget`). The code half; narrowing the live proxy lists is deploy config.
+- O-6 (`fix(auth): scope page-embedded keys to browser ingest`, dashboard
+  side in `feat(ui): mint browser and server keys apart; confirm a moved AI
+  endpoint`). Existing keys are server keys: pages keep working, but a key
+  already embedded in a page keeps its server reach until it is replaced by
+  a browser key and rotated.
+- O-4 (`fix(ai,jobs): guard AI-query and export clients against SSRF`, plus
+  the UI change above): netsafe on both clients, the stored LLM key bound to
+  its origin. Private AI/export endpoints now need
+  `OBSERVE_AI_ENDPOINT_ALLOW_CIDRS` / `OBSERVE_EXPORT_ALLOW_CIDRS`.
+- B-1 (`build(docker): pin base images by digest on supported Alpine 3.25`).
+- O-1 (`fix(health): report the running commit on from-source builds`,
+  `chore(deps): build the Go SDK on the pinned go1.26.12 toolchain`): the
+  main module already met the dependency floor; govulncheck is clean for it
+  and for `sdk/go`. The finding itself is that live ran an older release, so
+  it closes only when a release from this branch is deployed.
+- D-4, Observe half (`fix(ui): enforce a Content-Security-Policy on the
+  dashboard`): enforced `script-src 'self'` plus the inline theme script's
+  hash; `OBSERVE_CSP_REPORT_ONLY` is the escape hatch. Browser coverage in
+  `e2e/tests/csp.spec.ts` (CI e2e-smoke).
+
+Review of those fixes (before merge), fixed on the same branch with
+regression tests: a stale key repeated from a shared address no longer
+blocks that address's valid keys (item 1); the unrevoked key hashes are
+held in memory, so junk keys never reach the store and valid keys are never
+shed by the failure budget (2); keys in that index skip the pre-auth per-IP
+bucket (5); rate-limit buckets are per IPv6 /64 and the least recently used
+is evicted instead of refusing new addresses (3); known tracked links always
+redirect from an in-memory slug index, only recording is budgeted, and the
+pixel has its own larger budget (4); the public /healthz keeps the release
+version so `observe upgrade` works on a tailnet bind (6); a proxied loopback
+request is not a local health caller (7); sign-in uses a progressive delay
+and a store outage is not a failed login (8); the runtime is pinned to the
+Alpine 3.25.1 point release (10). The guarded AI/export transports ignore
+HTTPS_PROXY (CHANGELOG). Not changed: tracked links created on another
+instance resolve within the lookup budget until the next one-minute index
+refresh, and api_keys rewritten by a backup restore join the key index at
+the next 30-second refresh.
+
+Second review round, same branch, each with a regression test: known keys
+get their own pre-auth bucket per (key, /64) sized to the largest site cap
+and clamped to a quarter of the global bucket, so a known key cannot drain
+the instance-wide budget for everyone else (1); a sign-in attempt is checked
+and charged in one critical section before bcrypt, and refunded when the
+store is unavailable (2); a signed device cookie (HttpOnly, SameSite=Strict,
+Secure over HTTPS) exempts the account owner's browser from the per-account
+delay (3) - each cookie has a random device id whose wrong passwords are
+counted (five, then it loses the exemption; a success clears the count),
+and it is bound to the account's credential stamp, so a password change,
+reset or session revocation invalidates it; at most 20 devices are tracked
+per account (oldest evicted), so one account cannot fill the shared map; the key-guard failure budget is counted per IPv6 /64 (4); a store
+error during a slug lookup answers 503 with Retry-After, only a real miss
+404s (5); the link index is replaced on reload, so a restore removes links,
+and the restore guide says to restart the server (6). Documented, not
+changed: a header-less same-host TCP relay counts as a local /healthz caller
+(7). Still not changed: the known-key bucket size is read from the site caps
+at boot, so a site cap raised at runtime takes effect for it on restart.
+
+Open, outside this repository's code: O-8 (Nucleus on a shared network with
+the insecure-mode flags set: deploy config), D-3 (bootstrap credentials in
+deploy files and container env), X-2 (dashboard sharing a host with other
+apps), I-4 (HSTS at the edge). The Google Fonts import in
+`ui/src/styles/dashboard.css` is the one third-party origin the dashboard
+policy admits; self-hosting the font would remove it.
+
 ## Staging ML-DSA pilot review of `8df6d73d`
 
 The staging branch addresses the eight findings with per-archive updater

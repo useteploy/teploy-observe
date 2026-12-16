@@ -10,7 +10,6 @@ import (
 
 	"github.com/neutron-build/neutron/go/neutron"
 
-	"github.com/useteploy/teploy-observe/internal/auth"
 	"github.com/useteploy/teploy-observe/internal/authguard"
 	"github.com/useteploy/teploy-observe/internal/ingest"
 	"github.com/useteploy/teploy-observe/internal/logs"
@@ -78,7 +77,7 @@ func otlpGRPCHook(logger *slog.Logger) neutron.LifecycleHook {
 // configureOTLPGRPC builds the server when OBSERVE_OTLP_GRPC_ADDR is set. A
 // configuration error is held and returned from the hook's OnStart so it fails
 // startup cleanly.
-func configureOTLPGRPC(logger *slog.Logger, authSvc *auth.AuthService, limiter *ingest.RateLimiter,
+func configureOTLPGRPC(logger *slog.Logger, keys *authguard.Guard, limiter *ingest.RateLimiter,
 	traceIngest *tracing.IngestService, metricsSvc *metrics.Service, logSvc *logs.LogService) {
 	addr := strings.TrimSpace(os.Getenv("OBSERVE_OTLP_GRPC_ADDR"))
 	if addr == "" {
@@ -104,7 +103,7 @@ func configureOTLPGRPC(logger *slog.Logger, authSvc *auth.AuthService, limiter *
 	}, otlpgrpc.Deps{
 		// The guard adds a negative cache and a per-IP failed-attempt limit in
 		// front of the two-query key lookup.
-		Keys:    authguard.New(authSvc, authguard.Config{}),
+		Keys:    keys,
 		Limiter: limiter,
 		Ingester: otlpgrpc.Ingesters{
 			Traces: func(ctx context.Context, siteID string, req *tracepb.ExportTraceServiceRequest) error {

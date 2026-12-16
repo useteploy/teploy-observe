@@ -7,8 +7,8 @@
   },
   "compression": {
     "enabled": true,
-    "files": 82,
-    "gzipBytesSaved": 682703,
-    "brotliBytesSaved": 746328
+    "files": 83,
+    "gzipBytesSaved": 685205,
+    "brotliBytesSaved": 749048
   }
 }

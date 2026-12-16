@@ -2,7 +2,57 @@
 
 All notable changes to Observe are recorded here.
 
-## Unreleased
+## v0.3.0 — 2026-12-16
+
+December 2026 security audit release.
+
+### Upgrade notes
+
+- **Tracker keys are now browser keys.** A new key kind, *browser*, reaches only
+  what a browser SDK posts (events, errors, single log entries, replays,
+  experiment exposure/conversion, Sentry wire endpoints) and gets 403 on every
+  other keyed route. Existing keys stay *server* (telemetry) keys and keep
+  working everywhere, but a server key embedded in a public page should be
+  replaced: mint a **Tracker Key** under Settings > Sites, put it in the
+  snippet, then revoke the old key.
+- Public `/healthz` now returns only `{"status","version"}`. The detailed body
+  is served to a loopback caller with no forwarding headers or to a dashboard
+  bearer token.
+- New settings: `OBSERVE_INGEST_TRUSTED_PROXIES` (defaults to
+  `OBSERVE_TRUSTED_PROXIES`), `OBSERVE_INGEST_GLOBAL_RATE_LIMIT` (default
+  5000/s), `OBSERVE_CSP_REPORT_ONLY` (escape hatch), and the SSRF allowlists
+  below.
+- After `observe restore`, restart the server (or wait a minute) so the key and
+  link indexes reload.
+- Older trusted-device sign-in cookies are not carried over; the next
+  successful sign-in issues a new one.
+
+### Security
+
+- Dashboard served with an enforced Content-Security-Policy, walked by an e2e
+  test in CI.
+- Keyed ingest is rate-limited before the API-key lookup: per-IP (IPv6 per
+  /64), per known key and /64, and instance-wide. Valid key hashes are held in
+  memory so failure budgets never shed real traffic; revocation stays
+  immediate. Bucket tables evict idle entries instead of refusing new clients.
+- Short links: known slugs always redirect; click recording, the pixel and
+  unknown-slug lookups are budgeted; a store error answers 503, not 404;
+  stored request headers are capped.
+- Sign-in: per-listener trusted proxies, a progressive per-account delay
+  charged atomically before bcrypt (a store outage is not a failed sign-in),
+  and a per-device trusted-browser cookie (at most 5 wrong passwords per 24 h,
+  bound to the account's credential, at most 20 devices per account) so the
+  owner is not locked out by someone else's guessing.
+- Base images pinned by digest (Alpine 3.25.1); the Go SDK builds on the
+  pinned go1.26.12 toolchain; from-source builds report their commit.
+- Outbound AI-query and scheduled-export requests now go through the SSRF
+  guard (private, loopback, link-local and CGNAT destinations refused at
+  dial time; allowlists `OBSERVE_AI_ENDPOINT_ALLOW_CIDRS` and
+  `OBSERVE_EXPORT_ALLOW_CIDRS`). The guarded transport does **not** use
+  `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`: these requests dial the
+  destination directly. An install that reached its LLM provider or object
+  store only through an egress proxy needs direct egress to it (or to an
+  allowlisted address) after upgrading.
 
 ## v0.2.5 — 2026-12-14
 

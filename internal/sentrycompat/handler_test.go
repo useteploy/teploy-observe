@@ -29,6 +29,8 @@ func (fakeKeys) ValidateAPIKey(_ context.Context, key string) (auth.ValidatedKey
 		return auth.ValidatedKey{SiteID: "sitebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", Scopes: "telemetry"}, nil
 	case "obs_publish":
 		return auth.ValidatedKey{SiteID: "siteaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Scopes: "publish"}, nil
+	case "obs_browserA":
+		return auth.ValidatedKey{SiteID: "siteaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Scopes: "browser"}, nil
 	case "obs_down":
 		return auth.ValidatedKey{}, fmt.Errorf("%w: boom", auth.ErrAuthUnavailable)
 	}
@@ -242,6 +244,33 @@ func TestAuthBeforeParse(t *testing.T) {
 	rr := post(h, "/api/1/envelope/?sentry_key=bad", gz(t, bytes.Repeat([]byte("a"), 8<<20)), map[string]string{"Content-Encoding": "gzip"})
 	if rr.Code != 401 {
 		t.Fatalf("got %d", rr.Code)
+	}
+}
+
+// TestBrowserScopeKeyAccepted (security audit 2026-12, O-6): a stock Sentry
+// browser SDK posts with the DSN key from the page, so a browser-scoped key
+// must work on both wire endpoints - and stays bound to its own site.
+func TestBrowserScopeKeyAccepted(t *testing.T) {
+	sink := &fakeSink{}
+	h := newH(sink, nil)
+	body := envelope(evItem(browserEvent))
+
+	rr := post(h, "/api/1/envelope/?sentry_key=obs_browserA", body, nil)
+	if rr.Code != 200 || len(sink.got) != 1 || sink.got[0].site != siteA {
+		t.Fatalf("envelope with browser key: code %d pushed %+v (%s)", rr.Code, sink.got, rr.Body)
+	}
+
+	sink.got, sink.seen = nil, nil
+	rr = post(h, "/api/"+siteA+"/store/", []byte(nodeEvent), map[string]string{"X-Sentry-Auth": "Sentry sentry_key=obs_browserA"})
+	if rr.Code != 200 || len(sink.got) != 1 || sink.got[0].site != siteA {
+		t.Fatalf("store with browser key: code %d pushed %+v (%s)", rr.Code, sink.got, rr.Body)
+	}
+
+	// BoundSite still applies: the public key cannot write under another site.
+	sink.got, sink.seen = nil, nil
+	rr = post(h, "/api/"+siteB+"/envelope/?sentry_key=obs_browserA", body, nil)
+	if rr.Code != 403 || len(sink.got) != 0 {
+		t.Fatalf("cross-site with browser key: code %d pushed %d", rr.Code, len(sink.got))
 	}
 }
 

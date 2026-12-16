@@ -1,18 +1,27 @@
 package ingest
 
 import (
+	"container/list"
+	"net"
 	"net/http"
 	"sync"
 	"time"
 )
 
 // maxBuckets bounds the total bucket cardinality (audit F23). The map used
-// to grow without limit between cleanup sweeps — an attacker rotating
+// to grow without limit between cleanup sweeps - an attacker rotating
 // body-supplied site ids (or a flood of spoofed source IPs behind a proxy
-// that sets them) could allocate memory proportional to distinct keys. When
-// the budget is full, admission for NEW keys fails; existing buckets keep
-// working, so a legitimate population already in place is not evicted to
-// make room for the attacker's fresh bursts.
+// that sets them) could allocate memory proportional to distinct keys.
+//
+// When the budget is full, the least recently used bucket is evicted to make
+// room. It used to refuse every NEW key instead, which let a keyless client
+// rotating addresses (IPv6 through a CDN is effectively unlimited) fill the
+// table in front of the key check and then lock every address it had not
+// seen out of ingest and the public link routes (review of the 2026-12
+// security fixes, item 3). Buckets in active use stay at the front, so the
+// population being evicted is the idle one; an evicted client returns with a
+// fresh bucket. IPv6 addresses are bucketed per /64 (BucketAddr), so one
+// end site's rotation is one bucket.
 const maxBuckets = 250_000
 
 // RateLimiter implements a token bucket rate limiter keyed on a composite
@@ -22,7 +31,9 @@ const maxBuckets = 250_000
 // via SiteCap.
 type RateLimiter struct {
 	mu         sync.Mutex
-	buckets    map[string]*bucket
+	buckets    map[string]*list.Element // value: *bucket
+	lru        *list.List               // front = most recently used
+	maxBuckets int
 	rate       int           // default tokens per interval
 	interval   time.Duration // refill interval
 	burst      int           // default max bucket size
@@ -30,6 +41,8 @@ type RateLimiter struct {
 }
 
 type bucket struct {
+	key      string
+	lastUsed time.Time
 	tokens   int
 	lastFill time.Time
 	cap      int // burst cap for this bucket
@@ -40,7 +53,9 @@ type bucket struct {
 // rate: default requests allowed per interval. burst: default max burst size.
 func NewRateLimiter(rate int, interval time.Duration, burst int) *RateLimiter {
 	rl := &RateLimiter{
-		buckets:    make(map[string]*bucket),
+		buckets:    make(map[string]*list.Element),
+		lru:        list.New(),
+		maxBuckets: maxBuckets,
 		rate:       rate,
 		interval:   interval,
 		burst:      burst,
@@ -67,6 +82,20 @@ func (rl *RateLimiter) SetSiteCap(siteID string, ratePerSecond int) {
 	rl.siteLimits[siteID] = ratePerSecond
 }
 
+// MaxSiteCap is the largest per-site cap set with SetSiteCap, or the
+// default rate if that is larger.
+func (rl *RateLimiter) MaxSiteCap() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	m := rl.rate
+	for _, c := range rl.siteLimits {
+		if c > m {
+			m = c
+		}
+	}
+	return m
+}
+
 // Allow returns true if a request for (siteID, ip) is allowed. Either may be
 // empty; at least one must identify the caller.
 //
@@ -76,6 +105,7 @@ func (rl *RateLimiter) SetSiteCap(siteID string, ratePerSecond int) {
 // how many distinct IPs it spreads across). With no site cap set, only the
 // composite bucket applies, so default behavior is unchanged.
 func (rl *RateLimiter) Allow(siteID, ip string) bool {
+	ip = BucketAddr(ip)
 	key := siteID
 	if ip != "" {
 		if key != "" {
@@ -111,11 +141,6 @@ func (rl *RateLimiter) Allow(siteID, ip string) bool {
 		aggregate = rl.refillLocked("\x00site:"+siteID, siteOverride, siteOverride*2)
 	}
 
-	// nil bucket = the cardinality budget is full and this is a NEW key
-	// (audit F23): deny rather than grow the map without bound.
-	if composite == nil || (hasSiteCap && aggregate == nil) {
-		return false
-	}
 	if composite.tokens <= 0 {
 		return false
 	}
@@ -129,22 +154,51 @@ func (rl *RateLimiter) Allow(siteID, ip string) bool {
 	return true
 }
 
+// BucketAddr is the bucket identity of a client address: an IPv4 address
+// as itself, an IPv6 address as its /64 (one end site; rotating within it is
+// free for the client, so per-address buckets were none). Anything that does
+// not parse as an IP is returned unchanged.
+func BucketAddr(ip string) string {
+	if ip == "" {
+		return ""
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return v4.String()
+	}
+	return parsed.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
 // refillLocked fetches (or creates) the bucket for key, applies any retuned
 // rate/cap, refills tokens for elapsed time, and returns it without consuming
-// a token. Caller must hold rl.mu. Returns nil when the bucket-count budget
-// (maxBuckets, audit F23) is exhausted and key has no bucket yet — existing
-// buckets are never evicted to make room, so an in-place population keeps
-// service while brand-new keys are refused.
+// a token. Caller must hold rl.mu. At the cardinality budget (maxBuckets,
+// audit F23) a new key evicts the least recently used bucket.
 func (rl *RateLimiter) refillLocked(key string, rate, cap int) *bucket {
-	b, ok := rl.buckets[key]
+	now := time.Now()
+	el, ok := rl.buckets[key]
 	if !ok {
-		if len(rl.buckets) >= maxBuckets {
-			return nil
+		limit := rl.maxBuckets
+		if limit <= 0 {
+			limit = maxBuckets
 		}
-		b = &bucket{tokens: cap, lastFill: time.Now(), cap: cap, rate: rate}
-		rl.buckets[key] = b
+		for len(rl.buckets) >= limit {
+			oldest := rl.lru.Back()
+			if oldest == nil {
+				break
+			}
+			rl.lru.Remove(oldest)
+			delete(rl.buckets, oldest.Value.(*bucket).key)
+		}
+		b := &bucket{key: key, tokens: cap, lastFill: now, lastUsed: now, cap: cap, rate: rate}
+		rl.buckets[key] = rl.lru.PushFront(b)
 		return b
 	}
+	rl.lru.MoveToFront(el)
+	b := el.Value.(*bucket)
+	b.lastUsed = now
 	if b.rate != rate || b.cap != cap {
 		// site cap was retuned since last request; apply now
 		b.rate = rate
@@ -153,25 +207,31 @@ func (rl *RateLimiter) refillLocked(key string, rate, cap int) *bucket {
 			b.tokens = cap
 		}
 	}
-	elapsed := time.Since(b.lastFill)
+	elapsed := now.Sub(b.lastFill)
 	if refill := int(elapsed/rl.interval) * b.rate; refill > 0 {
 		b.tokens += refill
 		if b.tokens > b.cap {
 			b.tokens = b.cap
 		}
-		b.lastFill = time.Now()
+		b.lastFill = now
 	}
 	return b
 }
 
+// cleanup drops buckets unused for five minutes, oldest first.
 func (rl *RateLimiter) cleanup() {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	cutoff := time.Now().Add(-5 * time.Minute)
-	for key, b := range rl.buckets {
-		if b.lastFill.Before(cutoff) {
-			delete(rl.buckets, key)
+	for el := rl.lru.Back(); el != nil; {
+		b := el.Value.(*bucket)
+		if !b.lastUsed.Before(cutoff) {
+			break
 		}
+		prev := el.Prev()
+		rl.lru.Remove(el)
+		delete(rl.buckets, b.key)
+		el = prev
 	}
 }
 
@@ -180,10 +240,7 @@ func (rl *RateLimiter) cleanup() {
 // context.
 func (rl *RateLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ip := ClientIPFromContext(r.Context())
-		if ip == "" {
-			ip = r.RemoteAddr
-		}
+		ip := requestIP(r) // never "host:port": one bucket per connection was none
 		siteID := SiteIDFromContext(r.Context())
 		if !rl.Allow(siteID, ip) {
 			http.Error(w, `{"error":"rate limited"}`, http.StatusTooManyRequests)
