@@ -18,12 +18,19 @@ import (
 type PreAuthLimiter struct {
 	perIP  *RateLimiter
 	global *RateLimiter
+	// known buckets requests that carry a valid API key per (key, client
+	// /64), in place of the per-IP bucket (see KnownKey).
+	known *RateLimiter
 	// KnownKey, when set, reports from memory whether the request carries a
-	// valid API key (authguard's key index). Such a request skips the
-	// per-IP bucket: that bucket is sized for one client, while a large
-	// site's real traffic can arrive from one address (a server, a NAT)
-	// at its own, higher, per-site cap - which still applies after auth.
-	KnownKey func(r *http.Request) bool
+	// valid API key (authguard's key index) and returns an identifier for
+	// that key (not the key). Such a request is bucketed per (key, client
+	// address /64) at the known-key rate instead of per IP: a large site's
+	// real traffic can arrive from one address at its own, higher, per-site
+	// cap. It still spends the global bucket, and the known-key rate is at
+	// most a quarter of the global rate, so one address with one key - a
+	// browser key copied out of a page - cannot drain the global bucket and
+	// refuse every other site (review of the 2026-12 fixes, round 2, item 1).
+	KnownKey func(r *http.Request) (keyID string, ok bool)
 }
 
 // globalBucketKey cannot collide with a real client address.
@@ -31,7 +38,8 @@ const globalBucketKey = "\x00preauth-global"
 
 // NewPreAuthLimiter allows perIPRate requests per second per client IP and
 // globalRate per second in total (each with a 2x burst). A rate <= 0
-// disables that bucket.
+// disables that bucket. Requests with a known key get perIPRate per
+// (key, /64) until SetKnownKeyRate says otherwise.
 func NewPreAuthLimiter(perIPRate, globalRate int) *PreAuthLimiter {
 	p := &PreAuthLimiter{}
 	if perIPRate > 0 {
@@ -40,19 +48,39 @@ func NewPreAuthLimiter(perIPRate, globalRate int) *PreAuthLimiter {
 	if globalRate > 0 {
 		p.global = NewRateLimiter(globalRate, time.Second, globalRate*2)
 	}
+	p.SetKnownKeyRate(perIPRate)
 	return p
+}
+
+// SetKnownKeyRate sets the per-(key, /64) rate for requests with a known
+// key - normally the largest per-site cap - clamped to a quarter of the
+// global rate (and to at least 1). Call it before serving.
+func (p *PreAuthLimiter) SetKnownKeyRate(rate int) {
+	if p.global != nil {
+		if quarter := p.global.rate / 4; rate > quarter {
+			rate = quarter
+		}
+	}
+	if rate < 1 {
+		rate = 1
+	}
+	p.known = NewRateLimiter(rate, time.Second, rate*2)
 }
 
 // Allow reports whether a request from ip may proceed to key validation.
 func (p *PreAuthLimiter) Allow(ip string) bool {
-	return p.allow(ip, false)
+	return p.allow(ip, "", false)
 }
 
-func (p *PreAuthLimiter) allow(ip string, knownKey bool) bool {
+func (p *PreAuthLimiter) allow(ip, keyID string, knownKey bool) bool {
 	if p == nil {
 		return true
 	}
-	if !knownKey && p.perIP != nil && ip != "" && !p.perIP.Allow("", ip) {
+	if knownKey {
+		if p.known != nil && !p.known.Allow("\x00key:"+keyID, ip) {
+			return false
+		}
+	} else if p.perIP != nil && ip != "" && !p.perIP.Allow("", ip) {
 		return false
 	}
 	if p.global != nil && !p.global.Allow(globalBucketKey, "") {
@@ -65,8 +93,12 @@ func (p *PreAuthLimiter) allow(ip string, knownKey bool) bool {
 // the caller's IP or the instance-wide pre-auth budget is exhausted.
 func (p *PreAuthLimiter) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		known := p != nil && p.KnownKey != nil && p.KnownKey(r)
-		if !p.allow(requestIP(r), known) {
+		var keyID string
+		known := false
+		if p != nil && p.KnownKey != nil {
+			keyID, known = p.KnownKey(r)
+		}
+		if !p.allow(requestIP(r), keyID, known) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)

@@ -82,6 +82,20 @@ func (rl *RateLimiter) SetSiteCap(siteID string, ratePerSecond int) {
 	rl.siteLimits[siteID] = ratePerSecond
 }
 
+// MaxSiteCap is the largest per-site cap set with SetSiteCap, or the
+// default rate if that is larger.
+func (rl *RateLimiter) MaxSiteCap() int {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	m := rl.rate
+	for _, c := range rl.siteLimits {
+		if c > m {
+			m = c
+		}
+	}
+	return m
+}
+
 // Allow returns true if a request for (siteID, ip) is allowed. Either may be
 // empty; at least one must identify the caller.
 //

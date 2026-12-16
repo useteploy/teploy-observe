@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -908,8 +910,13 @@ func main() {
 		logger.Warn("api key index refresh failed; unknown keys fall back to the lookup budget", "err", err)
 	})
 	preAuthLimiter := ingest.NewPreAuthLimiter(rateLimit, cfg.IngestGlobalRateLimit)
-	preAuthLimiter.KnownKey = func(req *http.Request) bool {
-		return keyGuard.KnownGood(strings.TrimSpace(req.Header.Get("X-API-Key")))
+	preAuthLimiter.KnownKey = func(req *http.Request) (string, bool) {
+		key := strings.TrimSpace(req.Header.Get("X-API-Key"))
+		if !keyGuard.KnownGood(key) {
+			return "", false
+		}
+		h := sha256.Sum256([]byte(key))
+		return hex.EncodeToString(h[:8]), true
 	}
 	preAuth := preAuthLimiter.Middleware
 	configureOTLPGRPC(logger, keyGuard, rateLimiter, traceIngest, metricsSvc, logSvc)
@@ -924,6 +931,11 @@ func main() {
 	} else {
 		logger.Warn("could not load per-site ratelimits", "err", err)
 	}
+	// A known key gets the largest site cap per (key, /64) before auth,
+	// clamped to a quarter of the global pre-auth rate. Caps raised later
+	// take effect after a restart; the post-auth per-site limiter follows
+	// them at once.
+	preAuthLimiter.SetKnownKeyRate(rateLimiter.MaxSiteCap())
 	r.HandleFunc("OPTIONS /api/v1/{path...}", ingestPreflight)
 	apiKeyMW := auth.APIKeyAuthMiddleware(keyGuard)
 	// Every public ingest route is bounded by ingestDeadline (see
