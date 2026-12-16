@@ -20,7 +20,7 @@ import (
 // seen out of ingest and the public link routes (review of the 2026-12
 // security fixes, item 3). Buckets in active use stay at the front, so the
 // population being evicted is the idle one; an evicted client returns with a
-// fresh bucket. IPv6 addresses are bucketed per /64 (bucketAddr), so one
+// fresh bucket. IPv6 addresses are bucketed per /64 (BucketAddr), so one
 // end site's rotation is one bucket.
 const maxBuckets = 250_000
 
@@ -105,7 +105,7 @@ func (rl *RateLimiter) MaxSiteCap() int {
 // how many distinct IPs it spreads across). With no site cap set, only the
 // composite bucket applies, so default behavior is unchanged.
 func (rl *RateLimiter) Allow(siteID, ip string) bool {
-	ip = bucketAddr(ip)
+	ip = BucketAddr(ip)
 	key := siteID
 	if ip != "" {
 		if key != "" {
@@ -154,11 +154,11 @@ func (rl *RateLimiter) Allow(siteID, ip string) bool {
 	return true
 }
 
-// bucketAddr is the bucket identity of a client address: an IPv4 address
+// BucketAddr is the bucket identity of a client address: an IPv4 address
 // as itself, an IPv6 address as its /64 (one end site; rotating within it is
 // free for the client, so per-address buckets were none). Anything that does
 // not parse as an IP is returned unchanged.
-func bucketAddr(ip string) string {
+func BucketAddr(ip string) string {
 	if ip == "" {
 		return ""
 	}

@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/useteploy/teploy-observe/internal/auth"
+	"github.com/useteploy/teploy-observe/internal/ingest"
 )
 
 // ErrTooManyAttempts is returned (without consulting the store) when a client
@@ -294,6 +295,10 @@ func (g *Guard) Validate(ctx context.Context, key, clientIP string) (auth.Valida
 	if g == nil {
 		return auth.ValidatedKey{}, errors.New("authguard: nil guard")
 	}
+	// Failures are counted per address bucket - IPv4 as itself, IPv6 per
+	// /64 - the same identity the rate limiters use, so rotating within a
+	// /64 does not reset the budget.
+	clientIP = ingest.BucketAddr(clientIP)
 	now := g.cfg.Now()
 	kh := sha256.Sum256([]byte(key))
 

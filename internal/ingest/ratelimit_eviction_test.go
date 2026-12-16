@@ -67,8 +67,8 @@ func TestBucketAddr(t *testing.T) {
 		"not-an-ip":            "not-an-ip",
 		"":                     "",
 	} {
-		if got := bucketAddr(in); got != want {
-			t.Errorf("bucketAddr(%q) = %q, want %q", in, got, want)
+		if got := BucketAddr(in); got != want {
+			t.Errorf("BucketAddr(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

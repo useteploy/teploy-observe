@@ -210,3 +210,20 @@ func TestStaleKeyFromSharedAddressDoesNotBlockValidKeys(t *testing.T) {
 		}
 	}
 }
+
+// Re-review of the 2026-12 fixes, item 4: the failure count is per IPv6 /64
+// (as the rate limiter buckets), so rotating the interface identifier does
+// not buy a fresh failure budget per address.
+func TestIPFailureBudgetIsPerIPv6Slash64(t *testing.T) {
+	in := &fakeInner{}
+	g := New(in, Config{FailuresPerMinute: 5, GlobalFailuresPerSecond: -1})
+	for i := 0; i < 5; i++ {
+		_, _ = g.Validate(context.Background(), fmt.Sprintf("junk-%d", i), fmt.Sprintf("2001:db8:7:7::%x", i+1))
+	}
+	if _, err := g.Validate(context.Background(), "junk-next", "2001:db8:7:7:ffff::1"); !errors.Is(err, ErrTooManyAttempts) {
+		t.Fatalf("a fresh address in the same /64 was not blocked: %v", err)
+	}
+	if _, err := g.Validate(context.Background(), "junk-other", "2001:db8:7:8::1"); errors.Is(err, ErrTooManyAttempts) {
+		t.Fatal("the neighbouring /64 was blocked too")
+	}
+}
