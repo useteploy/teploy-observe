@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"strings"
@@ -11,7 +12,10 @@ import (
 // both listeners (the ingest listener allowlists it for the tunnel in front),
 // so its unauthenticated answer is a bare readiness verdict. The detailed
 // body - build, disk, WAL, queue and query-budget internals - is for internal
-// callers only.
+// callers only. The public body does carry the release version: `observe
+// upgrade` confirms the new binary through it (upgrade.WaitForVersionHealth)
+// and probes the configured address, which is not loopback on the tailnet
+// bind the README recommends; the version is public in the releases anyway.
 
 type ingestListenerCtxKey struct{}
 
@@ -41,8 +45,8 @@ func loopbackPeer(r *http.Request) bool {
 // dashboard listener, or to a request carrying a dashboard bearer token
 // (validated by authMW, which answers 401 for a bad one). Everything else -
 // including every request on the ingest listener - gets the public verdict.
-func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler) http.Handler {
-	public := publicHealth(detailed)
+func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler, version string) http.Handler {
+	public := publicHealth(detailed, version)
 	var authed http.Handler
 	if authMW != nil {
 		authed = authMW(detailed)
@@ -61,8 +65,9 @@ func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler)
 	})
 }
 
-// publicHealth runs the detailed check and keeps only its verdict.
-func publicHealth(detailed http.Handler) http.Handler {
+// publicHealth runs the detailed check and keeps only its verdict and the
+// release version.
+func publicHealth(detailed http.Handler, version string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rec := &statusOnlyWriter{header: http.Header{}}
 		detailed.ServeHTTP(rec, r)
@@ -70,18 +75,22 @@ func publicHealth(detailed http.Handler) http.Handler {
 		if code == 0 {
 			code = http.StatusOK
 		}
+		status := "ok"
+		if code >= 200 && code < 300 {
+			code = http.StatusOK
+		} else {
+			status = "fail"
+			if code < 500 {
+				code = http.StatusServiceUnavailable
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		if code >= 200 && code < 300 {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
-			return
-		}
-		if code < 500 {
-			code = http.StatusServiceUnavailable
-		}
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(`{"status":"fail"}` + "\n"))
+		_ = json.NewEncoder(w).Encode(struct {
+			Status  string `json:"status"`
+			Version string `json:"version"`
+		}{status, version})
 	})
 }
 
