@@ -354,3 +354,78 @@ func TestSlugLookupStoreErrorIs503NotMiss(t *testing.T) {
 		t.Fatalf("pixel on a store error: %d", w.Code)
 	}
 }
+
+// Re-review item 6: LoadIndex replaces the index with what the store holds.
+// After a restore to an older backup, a link the store no longer has must
+// stop redirecting once the index reloads, not live on in memory.
+func TestLoadIndexDropsLinksTheStoreNoLongerHas(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := schema.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewLinkService(db)
+	tenant := fmt.Sprintf("restore-%d", time.Now().UnixNano())
+	kept, err := svc.CreateLink(ctx, tenant, "site", "kept", "https://example.com/kept")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link the index holds but the store does not: what a restore to a
+	// backup taken before it was created leaves behind.
+	const gone = "abcdefabcdefabcd"
+	svc.remember(gone, linkTarget{LinkID: "gone", TenantID: tenant, Destination: "https://example.com/gone"})
+
+	svc.AllowLookup = func(*http.Request) bool { return false }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /l/{slug}", svc.ClickHandler())
+	get := func(slug string) int {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", "/l/"+slug, nil))
+		return w.Code
+	}
+	if code := get(gone); code != http.StatusFound {
+		t.Fatalf("before reload: %d", code)
+	}
+	if err := svc.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if code := get(gone); code != http.StatusNotFound {
+		t.Fatalf("link missing from the store after reload: %d, want 404", code)
+	}
+	if code := get(kept.Slug); code != http.StatusFound {
+		t.Fatalf("link in the store after reload: %d, want 302", code)
+	}
+}
+
+// A link remembered while a load runs (created on this instance after the
+// load's query was taken) survives that load.
+func TestLoadIndexKeepsLinksRememberedDuringTheLoad(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := schema.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewLinkService(db)
+	const fresh = "1234567812345678"
+	svc.remember(fresh, linkTarget{LinkID: "fresh", TenantID: "t", Destination: "https://example.com/fresh"})
+	svc.mu.Lock()
+	svc.added[fresh] = time.Now().Add(time.Hour) // as if remembered after the load began
+	svc.mu.Unlock()
+	if err := svc.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc.mu.RLock()
+	_, ok := svc.idx[fresh]
+	svc.mu.RUnlock()
+	if !ok {
+		t.Fatal("a link remembered during the load was dropped")
+	}
+}

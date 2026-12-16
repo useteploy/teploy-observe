@@ -50,6 +50,9 @@ type LinkService struct {
 	mu    sync.RWMutex
 	idx   map[string]linkTarget
 	idxAt time.Time
+	// added records when remember last put each slug in idx, so a load
+	// keeps only the entries added while it ran (see LoadIndex).
+	added map[string]time.Time
 }
 
 // linkTarget is what a public hit needs about a link.
@@ -96,10 +99,12 @@ func allow(fn func(*http.Request) bool, r *http.Request) bool {
 	return fn == nil || fn(r)
 }
 
-// LoadIndex (re)loads the slug index. Links are never deleted or edited, so
-// the loaded set is merged with what is already held: a link created while
-// the load ran is kept.
+// LoadIndex replaces the slug index with the links the store holds, so a
+// link the store no longer has (after a restore to an older backup) stops
+// resolving. Entries remembered while the load ran - a link created or
+// looked up meanwhile - are kept, since the query may not have seen them.
 func (s *LinkService) LoadIndex(ctx context.Context) error {
+	start := time.Now()
 	rows, err := nucleus.Query[TrackedLink](ctx, s.DB.SQL(),
 		`SELECT link_id, tenant_id, site_id, name, destination, slug, click_count, created_at, version FROM tracked_links`)
 	if err != nil {
@@ -111,9 +116,13 @@ func (s *LinkService) LoadIndex(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for slug, t := range s.idx {
+	for slug, at := range s.added {
+		if at.Before(start) {
+			delete(s.added, slug)
+			continue
+		}
 		if _, ok := m[slug]; !ok {
-			m[slug] = t
+			m[slug] = s.idx[slug]
 		}
 	}
 	s.idx = m
@@ -149,7 +158,11 @@ func (s *LinkService) remember(slug string, t linkTarget) {
 	if s.idx == nil {
 		s.idx = map[string]linkTarget{}
 	}
+	if s.added == nil {
+		s.added = map[string]time.Time{}
+	}
 	s.idx[slug] = t
+	s.added[slug] = time.Now()
 }
 
 // resolve finds slug's link: from the index, else (within AllowLookup) from
