@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/useteploy/teploy-observe/internal/principals"
@@ -98,5 +99,39 @@ func TestForceResetAdminPassword_HappyPath(t *testing.T) {
 	}
 	if !checkPassword("reset-password-456", user.PasswordHash) {
 		t.Error("reset password does not authenticate after ForceResetAdminPassword")
+	}
+}
+
+// Re-review of the 2026-12 fixes, item 3 follow-up: the sign-in device
+// cookie is bound to LoginDeviceStamp, so changing the password must change
+// the stamp (and with it invalidate every existing device cookie).
+func TestLoginDeviceStampChangesWithThePassword(t *testing.T) {
+	ctx, db, done := connect(t)
+	defer done()
+	svc := testService(db)
+
+	user := uniqueSite("stamp")
+	id := seedLocalPrincipal(t, svc, user, "original-password", RoleAdmin, principals.OriginAdmin)
+	defer db.SQL().Exec(ctx, "DELETE FROM principals WHERE id = $1", id)
+
+	before, err := svc.LoginDeviceStamp(ctx, user)
+	if err != nil || before == "" {
+		t.Fatalf("stamp: %q %v", before, err)
+	}
+	if again, _ := svc.LoginDeviceStamp(ctx, user); again != before {
+		t.Fatal("stamp is not stable while the credential is unchanged")
+	}
+	if strings.Contains(before, "$2") {
+		t.Fatal("stamp exposes the password hash")
+	}
+	if err := svc.ChangePassword(ctx, id, "original-password", "new-password-123"); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
+	after, err := svc.LoginDeviceStamp(ctx, user)
+	if err != nil || after == "" || after == before {
+		t.Fatalf("stamp after a password change: %q (before %q) %v", after, before, err)
+	}
+	if none, err := svc.LoginDeviceStamp(ctx, user+"-missing"); err != nil || none != "" {
+		t.Fatalf("stamp for a missing account: %q %v", none, err)
 	}
 }

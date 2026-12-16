@@ -881,7 +881,7 @@ func main() {
 	// --- Auth API (public) ---
 	// IP-keyed rate limit on login throttles password brute-force (10/min/IP).
 	loginLimiter := ingest.NewRateLimiter(10, time.Minute, 10)
-	loginDevices := newLoginDeviceCookies(cfg.JWTSecret, strings.HasPrefix(cfg.PublicURL, "https://"))
+	loginDevices := newLoginDeviceCookies(cfg.JWTSecret, strings.HasPrefix(cfg.PublicURL, "https://"), authSvc.LoginDeviceStamp)
 	loginGroup := r.Group("/api/v1", ipRateLimitMW(loginLimiter), loginBodyMiddleware, loginDevices.Middleware)
 	// Plus a per-account progressive delay (5 free failures, then 1 s,
 	// 2 s, 4 s ... up to 15 min) that no choice of client IP can reset
@@ -2527,11 +2527,17 @@ func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *acc
 		// Check and charge in one step, before bcrypt (see Begin): when the
 		// account's delay expires only one concurrent attempt goes through.
 		var charge loginCharge
-		// A browser that signed in to this account before (valid device
-		// cookie) is not subject to the per-account delay, so someone
-		// guessing the admin's password cannot keep the admin out.
+		// A browser that signed in to this account before (a device cookie
+		// valid for its current credential) is not subject to the
+		// per-account delay, so someone guessing the admin's password
+		// cannot keep the admin out. Its own wrong passwords are counted
+		// per device; past the limit it takes the per-account path too.
 		ld := loginDeviceFrom(ctx)
-		trustedDevice := ld != nil && devices.valid(ld.presented, input.Username)
+		var deviceID string
+		var trustedDevice bool
+		if ld != nil {
+			deviceID, trustedDevice = devices.trust(ctx, ld.presented, input.Username)
+		}
 		if accounts != nil && !trustedDevice {
 			var wait time.Duration
 			if wait, charge = accounts.Begin(input.Username); wait > 0 {
@@ -2550,8 +2556,11 @@ func loginHandler(authSvc passwordLoginer, auditSvc auditRecorder, accounts *acc
 				accounts.Succeeded(input.Username)
 			}
 		}
-		if err == nil && ld != nil && devices != nil {
-			ld.issueFor = input.Username
+		if trustedDevice && unavailable {
+			devices.refund(deviceID)
+		}
+		if err == nil && ld != nil {
+			ld.issue = devices.succeeded(ctx, deviceID, input.Username)
 		}
 		// Best-effort audit: record who attempted to log in and whether it
 		// succeeded. A failed audit write must never block (or fail) a login,

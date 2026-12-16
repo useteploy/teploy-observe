@@ -75,7 +75,10 @@ the instance-wide budget for everyone else (1); a sign-in attempt is checked
 and charged in one critical section before bcrypt, and refunded when the
 store is unavailable (2); a signed device cookie (HttpOnly, SameSite=Strict,
 Secure over HTTPS) exempts the account owner's browser from the per-account
-delay (3); the key-guard failure budget is counted per IPv6 /64 (4); a store
+delay (3) - each cookie has a random device id whose wrong passwords are
+counted (five, then it loses the exemption; a success clears the count),
+and it is bound to the account's credential stamp, so a password change,
+reset or session revocation invalidates it; the key-guard failure budget is counted per IPv6 /64 (4); a store
 error during a slug lookup answers 503 with Retry-After, only a real miss
 404s (5); the link index is replaced on reload, so a restore removes links,
 and the restore guide says to restart the server (6). Documented, not
