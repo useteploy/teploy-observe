@@ -143,9 +143,10 @@ site-scoped; browser keys are telemetry-only by design); `/healthz` 503
 with `database unavailable` means the engine connection failed (the error
 itself is in the log) — check `OBSERVE_NUCLEUS_URL` first. Durable-ingest
 posture and all counters are on `/healthz` (see the WAL notes under
-Platform below). The detailed body is served only to a loopback caller
-(`curl http://127.0.0.1:3000/healthz` inside the container) or with a
-dashboard bearer token; every other caller, and every request on the ingest
+Platform below). The detailed body is served only to a direct loopback caller
+(`curl http://127.0.0.1:3000/healthz` inside the container; not a request
+carrying a forwarding header, and not from an address listed in
+`OBSERVE_TRUSTED_PROXIES`) or with a dashboard bearer token; every other caller, and every request on the ingest
 listener, gets just the verdict and release version
 (`{"status":"ok","version":"v0.2.6"}`, or `"status":"fail"`) with the same
 status code; `observe upgrade` confirms a new binary through that version.

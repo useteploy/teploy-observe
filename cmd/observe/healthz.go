@@ -30,22 +30,40 @@ func viaIngestListener(r *http.Request) bool {
 	return v
 }
 
-// loopbackPeer reports whether the TCP peer itself (never a forwarded
-// header) is a loopback address.
-func loopbackPeer(r *http.Request) bool {
+// localPeer reports whether the request is a direct local call: the TCP
+// peer is a loopback address, it is not one of the configured trusted
+// proxies, and the request carries no forwarding header. A reverse proxy
+// on the same host (Caddy, a tunnel agent) also connects from loopback; it
+// is relaying someone else, and it says so either by being listed in
+// OBSERVE_TRUSTED_PROXIES or by adding X-Forwarded-For / X-Real-Ip /
+// Forwarded. Either way that caller is not local.
+func localPeer(r *http.Request, trusted []*net.IPNet) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
 	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	if ip == nil || !ip.IsLoopback() {
+		return false
+	}
+	for _, n := range trusted {
+		if n.Contains(ip) {
+			return false
+		}
+	}
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+		if r.Header.Get(h) != "" {
+			return false
+		}
+	}
+	return true
 }
 
-// healthzRoute serves the detailed health body to a loopback peer on the
-// dashboard listener, or to a request carrying a dashboard bearer token
+// healthzRoute serves the detailed health body to a direct local caller
+// (localPeer) on the dashboard listener, or to a request carrying a dashboard bearer token
 // (validated by authMW, which answers 401 for a bad one). Everything else -
 // including every request on the ingest listener - gets the public verdict.
-func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler, version string) http.Handler {
+func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler, version string, trustedProxies []*net.IPNet) http.Handler {
 	public := publicHealth(detailed, version)
 	var authed http.Handler
 	if authMW != nil {
@@ -55,7 +73,7 @@ func healthzRoute(detailed http.Handler, authMW func(http.Handler) http.Handler,
 		switch {
 		case viaIngestListener(r):
 			public.ServeHTTP(w, r)
-		case loopbackPeer(r):
+		case localPeer(r, trustedProxies):
 			detailed.ServeHTTP(w, r)
 		case authed != nil && strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "):
 			authed.ServeHTTP(w, r)

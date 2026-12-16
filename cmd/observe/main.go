@@ -1848,7 +1848,7 @@ func main() {
 		health["status"] = "ok"
 		_ = json.NewEncoder(w).Encode(health)
 	})
-	r.Handle("GET /healthz", healthzRoute(healthDetailed, jwtMW, version))
+	r.Handle("GET /healthz", healthzRoute(healthDetailed, jwtMW, version, dashboardProxies))
 	r.Handle("GET /assets/", http.FileServer(http.FS(uiSub)))
 
 	// The tab icon sits at the build root, not under /assets/, so it needs its

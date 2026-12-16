@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -37,8 +38,6 @@ func healthReq(remote, auth string, viaIngest bool) *http.Request {
 	if auth != "" {
 		r.Header.Set("Authorization", auth)
 	}
-	// A forwarded header must never make a remote caller look local.
-	r.Header.Set("X-Forwarded-For", "127.0.0.1")
 	if viaIngest {
 		r = markIngestListener(r)
 	}
@@ -49,7 +48,7 @@ func healthReq(remote, auth string, viaIngest bool) *http.Request {
 // body; the public answer is a bare verdict with the same status code, and a
 // database error never reaches it.
 func TestHealthzPublicVariantIsVerdictOnly(t *testing.T) {
-	ok := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "1.2.3")
+	ok := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "1.2.3", nil)
 	cases := []struct {
 		name     string
 		req      *http.Request
@@ -77,7 +76,7 @@ func TestHealthzPublicVariantIsVerdictOnly(t *testing.T) {
 		}
 	}
 
-	failing := healthzRoute(fakeDetailed(503, `{"error":"dial tcp 10.0.0.5:5432: connection refused"}`), fakeJWT, "1.2.3")
+	failing := healthzRoute(fakeDetailed(503, `{"error":"dial tcp 10.0.0.5:5432: connection refused"}`), fakeJWT, "1.2.3", nil)
 	rec := httptest.NewRecorder()
 	failing.ServeHTTP(rec, healthReq("203.0.113.1:1", "", true))
 	if rec.Code != 503 || strings.TrimSpace(rec.Body.String()) != `{"status":"fail","version":"1.2.3"}` {
@@ -91,7 +90,7 @@ func TestHealthzPublicVariantIsVerdictOnly(t *testing.T) {
 // public body, which used to have no version, so every such upgrade timed
 // out and rolled back. The public body now carries it.
 func TestUpgradeProbeSeesVersionFromNonLoopbackPeer(t *testing.T) {
-	route := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "v0.2.6")
+	route := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "v0.2.6", nil)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.RemoteAddr = "100.64.0.20:40000" // the tailnet bind: not loopback
 		route.ServeHTTP(w, r)
@@ -108,5 +107,40 @@ func TestUpgradeProbeSeesVersionFromNonLoopbackPeer(t *testing.T) {
 	route.ServeHTTP(rec, healthReq("100.64.0.20:40000", "", false))
 	if strings.Contains(rec.Body.String(), "capacity") {
 		t.Fatalf("public body leaked detail: %s", rec.Body.String())
+	}
+}
+
+// Review of the 2026-12 security fixes, item 7: a loopback peer is local
+// only when it is calling directly. A same-host reverse proxy also connects
+// from loopback - when it adds a forwarding header, or is listed as a
+// trusted proxy, the caller behind it gets the public body. A forwarded
+// header naming loopback never makes a remote peer local either.
+func TestHealthzLoopbackThroughAProxyIsNotLocal(t *testing.T) {
+	_, lo, _ := net.ParseCIDR("127.0.0.1/32")
+	plain := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "1.2.3", nil)
+	proxied := healthzRoute(fakeDetailed(200, detailedBody), fakeJWT, "1.2.3", []*net.IPNet{lo})
+	detailed := func(h http.Handler, r *http.Request) bool {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return strings.Contains(rec.Body.String(), "capacity")
+	}
+	withHeader := func(remote, k, v string) *http.Request {
+		r := healthReq(remote, "", false)
+		r.Header.Set(k, v)
+		return r
+	}
+	if !detailed(plain, healthReq("127.0.0.1:5000", "", false)) {
+		t.Fatal("a direct loopback call (container healthcheck) must get the detail")
+	}
+	for _, h := range []string{"X-Forwarded-For", "X-Real-Ip", "Forwarded"} {
+		if detailed(plain, withHeader("127.0.0.1:5000", h, "203.0.113.9")) {
+			t.Fatalf("loopback peer carrying %s treated as local", h)
+		}
+	}
+	if detailed(proxied, healthReq("127.0.0.1:5000", "", false)) {
+		t.Fatal("a loopback peer on the trusted-proxy list treated as local")
+	}
+	if detailed(plain, withHeader("100.64.1.2:5000", "X-Forwarded-For", "127.0.0.1")) {
+		t.Fatal("a forwarded loopback address made a remote peer local")
 	}
 }
