@@ -185,32 +185,118 @@ func TestClickFieldsAreCapped(t *testing.T) {
 	}
 }
 
-// Security audit 2026-12 (O-3): a refused hit does no database work. The
-// service has no DB here, so any lookup would panic; the pixel still serves
-// its GIF and the redirect answers 429.
-func TestRateLimitedHitsSkipStorage(t *testing.T) {
+// Security audit 2026-12 (O-3) and review item 4: with every budget spent,
+// a known link still redirects (from the index, no database: the service has
+// none here, so any lookup or insert would be visible) and its pixel still
+// serves the GIF; an unknown slug is a 404 without a lookup while the index
+// is current, and a 503 - not a 404 for a link that may exist - while it is
+// not. A malformed slug never gets that far.
+func TestOverBudgetHitsStillRedirectAndSkipStorage(t *testing.T) {
+	refuse := func(*http.Request) bool { return false }
 	svc := NewLinkService(nil)
-	svc.AllowRecord = func(*http.Request) bool { return false }
+	svc.AllowLookup, svc.AllowClick, svc.AllowPixel = refuse, refuse, refuse
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /t/{slug}/pixel.gif", svc.PixelHandler())
 	mux.HandleFunc("GET /l/{slug}", svc.ClickHandler())
-	for _, slug := range []string{"deadbeef", "0123456789abcdef"} {
+	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("GET", "/t/"+slug+"/pixel.gif", nil))
-		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), transparentGIF) {
-			t.Fatalf("pixel %s: %d", slug, w.Code)
+		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w
+	}
+
+	// No index loaded yet (store unreachable since boot): unknown slugs 503.
+	if w := get("/l/0123456789abcdef"); w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("unknown slug without an index: %d", w.Code)
+	}
+
+	svc.mu.Lock()
+	svc.idx = map[string]linkTarget{"deadbeef": {LinkID: "l1", TenantID: "t", Destination: "https://example.com/landing"}}
+	svc.idxAt = time.Now()
+	svc.mu.Unlock()
+
+	for i := 0; i < 100; i++ {
+		w := get("/l/deadbeef")
+		if w.Code != http.StatusFound || w.Header().Get("Location") != "https://example.com/landing" {
+			t.Fatalf("over-budget redirect %d: %d %q", i, w.Code, w.Header().Get("Location"))
 		}
-		w = httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("GET", "/l/"+slug, nil))
-		if w.Code != http.StatusTooManyRequests {
-			t.Fatalf("redirect %s: %d, want 429", slug, w.Code)
+		if w := get("/t/deadbeef/pixel.gif"); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), transparentGIF) {
+			t.Fatalf("pixel: %d", w.Code)
 		}
 	}
-	// A malformed slug is refused before any lookup too.
-	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest("GET", "/l/not-a-slug", nil))
-	if w.Code != http.StatusNotFound {
+	if w := get("/l/0123456789abcdef"); w.Code != http.StatusNotFound {
+		t.Fatalf("unknown slug with a current index: %d, want 404", w.Code)
+	}
+	if w := get("/l/not-a-slug"); w.Code != http.StatusNotFound {
 		t.Fatalf("malformed slug: %d", w.Code)
+	}
+}
+
+// Against a real store: a link created through the service redirects from
+// the index with lookups refused, LoadIndex picks up a link created behind
+// the service's back, and recording follows its own budget - the pixel's
+// separate from the redirect's.
+func TestLinkIndexAndSeparateRecordingBudgets(t *testing.T) {
+	ctx := context.Background()
+	db, err := nucleus.Connect(ctx, nucleustest.DSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := schema.Apply(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewLinkService(db)
+	tenant := fmt.Sprintf("idx-%d", time.Now().UnixNano())
+	link, err := svc.CreateLink(ctx, tenant, "site", "own", "https://example.com/own")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := NewLinkService(db) // another instance
+	foreign, err := other.CreateLink(ctx, tenant, "site", "foreign", "https://example.com/foreign")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clicks, pixels := 0, 0
+	svc.AllowLookup = func(*http.Request) bool { return false }
+	svc.AllowClick = func(*http.Request) bool { clicks++; return clicks <= 1 }
+	svc.AllowPixel = func(*http.Request) bool { pixels++; return pixels <= 2 }
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /t/{slug}/pixel.gif", svc.PixelHandler())
+	mux.HandleFunc("GET /l/{slug}", svc.ClickHandler())
+	get := func(path string) int {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w.Code
+	}
+	if code := get("/l/" + foreign.Slug); code != http.StatusServiceUnavailable {
+		t.Fatalf("foreign link before any index load, lookups refused: %d", code)
+	}
+	if err := svc.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, slug := range []string{link.Slug, foreign.Slug} {
+		for i := 0; i < 3; i++ {
+			if code := get("/l/" + slug); code != http.StatusFound {
+				t.Fatalf("redirect %s: %d", slug, code)
+			}
+		}
+	}
+	for i := 0; i < 3; i++ {
+		get("/t/" + link.Slug + "/pixel.gif")
+	}
+	links, err := svc.ListLinks(ctx, tenant, "site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, l := range links {
+		got[l.Slug] = l.ClickCount
+	}
+	// own: 1 recorded redirect + 2 recorded pixels; foreign: none recorded
+	// (the redirect budget was spent by then), but all three redirected.
+	if got[link.Slug] != "3" || got[foreign.Slug] != "0" {
+		t.Fatalf("recorded clicks: %v", got)
 	}
 }
 

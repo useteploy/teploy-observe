@@ -1698,18 +1698,33 @@ func main() {
 		neutron.WithTags("links"), neutron.WithSummary("List tracked links"))
 	neutron.Post(linkEditor, "", createLinkHandler(linkSvc),
 		neutron.WithTags("links"), neutron.WithSummary("Create tracked link"))
-	// Public redirect and pixel (no auth). Security audit 2026-12 (O-3):
-	// each hit is a slug lookup plus an INSERT, so both are budgeted per
-	// client IP (60/min) and instance-wide (50/s) before any database work.
-	linkIPLimiter := ingest.NewRateLimiter(60, time.Minute, 60)
-	linkGlobalLimiter := ingest.NewRateLimiter(50, time.Second, 100)
-	linkSvc.AllowRecord = func(req *http.Request) bool {
-		ip := ingest.ClientIPFromContext(req.Context())
-		if ip == "" {
-			ip, _, _ = net.SplitHostPort(req.RemoteAddr)
+	// Public redirect and pixel (no auth). Security audit 2026-12 (O-3) and
+	// review item 4: slugs resolve from an in-memory index (refreshed every
+	// minute, CreateLink adds at once), so a known link always redirects.
+	// Budgets apply to database work only: a lookup for a slug the index
+	// lacks, and recording a hit. The pixel records under its own, larger
+	// per-IP budget - mail image proxies fetch for many recipients from a
+	// few addresses.
+	clientAddr := func(req *http.Request) string {
+		if ip := ingest.ClientIPFromContext(req.Context()); ip != "" {
+			return ip
 		}
-		return linkIPLimiter.Allow("", ip) && linkGlobalLimiter.Allow("\x00links", "")
+		ip, _, _ := net.SplitHostPort(req.RemoteAddr)
+		return ip
 	}
+	budget := func(perIPPerMin, globalPerSec int, name string) func(*http.Request) bool {
+		perIP := ingest.NewRateLimiter(perIPPerMin, time.Minute, perIPPerMin)
+		global := ingest.NewRateLimiter(globalPerSec, time.Second, globalPerSec*2)
+		return func(req *http.Request) bool {
+			return perIP.Allow("", clientAddr(req)) && global.Allow("\x00"+name, "")
+		}
+	}
+	linkSvc.AllowLookup = budget(60, 50, "link-lookup")
+	linkSvc.AllowClick = budget(60, 200, "link-click")
+	linkSvc.AllowPixel = budget(600, 200, "link-pixel")
+	go linkSvc.RunIndex(context.Background(), time.Minute, func(err error) {
+		logger.Warn("tracked-link index refresh failed; unknown slugs fall back to budgeted lookups", "err", err)
+	})
 	r.HandleFunc("GET /l/{slug}", linkSvc.ClickHandler())
 	// Tracking pixel (no auth)
 	r.HandleFunc("GET /t/pixel.gif", linkSvc.PixelHandler())
