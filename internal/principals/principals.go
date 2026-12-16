@@ -150,8 +150,11 @@ func (s *Store) LocalByUsername(ctx context.Context, username string) (*Principa
 	return s.localByUsernameLocked(ctx, username)
 }
 
-// CountLocal returns how many local principals exist. "Is this install
-// claimed" - the first-run grace gate reads it.
+// CountLocal returns how many local principals exist. The auth gates read
+// it as one of two facts that decide the first-run grace period; on its own
+// it cannot tell a never-set-up install from one whose account rows are
+// gone, so it is never the whole answer — the auth package reads the setup
+// claim next to it.
 func (s *Store) CountLocal(ctx context.Context) (int64, error) {
 	rows, err := nucleus.Query[struct {
 		Count int64 `db:"count"`
@@ -231,15 +234,23 @@ func (s *Store) CreateLocal(ctx context.Context, username, email, passwordHash, 
 	return p, nil
 }
 
+// ErrLastLocalAdmin is SetRole's refusal to demote the last local
+// administrator: a sentinel, so a caller can tell that refusal from a failed
+// write or a missing row and answer accordingly.
+var ErrLastLocalAdmin = fmt.Errorf("principals: cannot demote the last local administrator")
+
 // SetRole changes a principal's role and bumps token_version, so every JWT
 // issued under the old role stops authenticating on its next use (audit F03:
 // role changes must revoke tokens). R08 (round 4): demoting the LAST local
-// administrator is refused inside the serialized mutation — without a local
-// admin, setup stays closed (local principals exist) while the ordinary
-// password-reset recovery path has no account to reset. OIDC-managed roles
-// (UpsertOIDC) are deliberately not guarded here: the IdP is authoritative
-// for them, and SSO-only installs document break-glass via
-// OBSERVE_ADMIN_USER provisioning instead. Returns the updated principal.
+// administrator is refused with ErrLastLocalAdmin inside the serialized
+// mutation — without a local admin, setup stays closed (local principals
+// exist) while the ordinary password-reset recovery path has no account to
+// reset. The count runs under the same store mutex as the write, so two
+// concurrent demotions of the last two admins cannot both pass: the second
+// one counts the first one's demotion. OIDC-managed roles (UpsertOIDC) are
+// deliberately not guarded here: the IdP is authoritative for them, and
+// SSO-only installs document break-glass via OBSERVE_ADMIN_USER provisioning
+// instead. Returns the updated principal.
 func (s *Store) SetRole(ctx context.Context, id, role string) (*Principal, error) {
 	return s.replace(ctx, id, func(p *Principal) error {
 		if p.Kind == KindLocal && p.Role == "admin" && role != "admin" {
@@ -254,7 +265,7 @@ func (s *Store) SetRole(ctx context.Context, id, role string) (*Principal, error
 				return fmt.Errorf("principals: check remaining local admins: %w", err)
 			}
 			if len(rows) != 1 || rows[0].N == 0 {
-				return fmt.Errorf("principals: cannot demote the last local administrator")
+				return ErrLastLocalAdmin
 			}
 		}
 		p.Role = role

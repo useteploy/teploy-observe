@@ -22,6 +22,7 @@ import (
 
 	"github.com/useteploy/teploy-observe/internal/auth"
 	"github.com/useteploy/teploy-observe/internal/nucleustest"
+	"github.com/useteploy/teploy-observe/internal/principals"
 	"github.com/useteploy/teploy-observe/internal/schema"
 	"github.com/useteploy/teploy-observe/internal/svctoken"
 )
@@ -110,8 +111,23 @@ func TestServiceTokenIsRefusedEverywhereElseOnTheRealBinary(t *testing.T) {
 
 	secret := strings.Repeat("b", 48)
 	authSvc := auth.NewAuthService(db, secret, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	// The sweep asserts 401/403, the refusals of an install that HAS an
+	// account. A set-up install with none is locked and answers 503 instead,
+	// and this engine's account rows are shared with every other suite.
+	// EnsureAdmin creates the account on a never-set-up install and is a
+	// no-op on any other, so seed one directly when there is none.
 	if _, err := authSvc.EnsureAdmin(ctx, "svc-sweep-admin", "svc-sweep-password-1234"); err != nil {
 		t.Fatalf("ensure admin: %v", err)
+	}
+	count, err := authSvc.Principals().CountLocal(ctx)
+	if err != nil {
+		t.Fatalf("count local accounts: %v", err)
+	}
+	if count == 0 {
+		if _, err := authSvc.Principals().CreateLocal(ctx, "svc-sweep-account", "", "not-a-signable-hash",
+			auth.RoleAdmin, "", principals.OriginAdmin); err != nil {
+			t.Fatalf("seed a local account: %v", err)
+		}
 	}
 	plaintext, tok, err := svctoken.NewStore(db).Create(ctx, "sweep-"+randHex(t), "", "root", allScopes)
 	if err != nil {
@@ -186,6 +202,19 @@ collect:
 		}
 	}
 	t.Logf("swept %d of %d routes", tested, len(seen))
+
+	// Nothing deletes an account through the API today, which is why there
+	// is no "last administrator" guard on a delete. If a route appears under
+	// either of these prefixes it must refuse to remove the last local
+	// administrator, serialized like SetRole's demotion guard: a set-up
+	// install with no account is locked, not a fresh one.
+	for route := range seen {
+		method, pattern, _ := strings.Cut(route, " ")
+		if method == http.MethodDelete &&
+			(strings.HasPrefix(pattern, "/api/v1/platform/users") || strings.HasPrefix(pattern, "/api/v1/users")) {
+			t.Errorf("%s deletes an account: add the last-administrator guard before registering it", route)
+		}
+	}
 
 	// The allowed surface works, and leaves a real row in the real audit chain.
 	createRef := fmt.Sprintf(`{"external_ref":"sweep-%s"}`, randHex(t))

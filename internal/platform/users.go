@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"time"
 
@@ -124,6 +125,11 @@ func (s *UserService) UpdateRole(ctx context.Context, userID, role string) error
 	}
 	_, err := s.store.SetRole(ctx, userID, role)
 	if err != nil {
+		if errors.Is(err, principals.ErrLastLocalAdmin) {
+			// A refusal, not a missing row: keep it recognizable so the API
+			// can answer 409 with the reason instead of "not found".
+			return err
+		}
 		return fmt.Errorf("user %s not found: %w", userID, err)
 	}
 	return nil

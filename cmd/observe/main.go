@@ -254,14 +254,17 @@ func main() {
 		}
 	}
 
-	// Auto-seed the first admin only when OBSERVE_ADMIN_PASSWORD is explicitly
-	// set. An empty password means a fresh install: the /setup wizard in the
+	// Auth bootstrap state, settled before the listener opens. OBSERVE_ADMIN_PASSWORD
+	// has two jobs here. On an install that was never set up it creates the first
+	// admin; an empty password means a fresh install: the /setup wizard in the
 	// browser lets the operator choose credentials interactively on first visit.
-	if cfg.AdminPassword != "" {
-		if _, err := authSvc.EnsureAdmin(ctx, cfg.AdminUser, cfg.AdminPassword); err != nil {
-			logger.Error("failed to ensure admin user", "err", err)
-			os.Exit(1)
-		}
+	// On an install that WAS set up but has no local account left it recreates
+	// the admin — without it that install is locked (every dashboard request is
+	// refused) until someone with access to the host supplies a password. The
+	// same pass marks an install whose accounts predate the setup claim.
+	if err := authSvc.ReconcileBootstrap(ctx, cfg.AdminUser, cfg.AdminPassword); err != nil {
+		logger.Error("failed to reconcile auth bootstrap state", "err", err)
+		os.Exit(1)
 	}
 
 	// Site service
@@ -1123,7 +1126,7 @@ func main() {
 	platformAdmin := platformGroup.Group("", requireAdmin)
 	neutron.Get(platformGroup, "/users", listUsersHandler(userSvc),
 		neutron.WithTags("platform"), neutron.WithSummary("List users"))
-	neutron.Post(platformAdmin, "/users", createUserHandler(userSvc),
+	neutron.Post(platformAdmin, "/users", createUserHandler(userSvc, authSvc),
 		neutron.WithTags("platform"), neutron.WithSummary("Create/invite user"))
 	neutron.Post(platformAdmin, "/users/{user_id}/role", updateUserRoleHandler(userSvc),
 		neutron.WithTags("platform"), neutron.WithSummary("Update user role"))
@@ -1558,8 +1561,11 @@ func main() {
 
 	// --- First-run setup wizard (public, no auth) ---
 	// GET returns {"needs_setup":bool}. POST creates the first admin and returns
-	// a JWT so the browser is immediately logged in. The POST refuses once an
-	// admin exists, so these endpoints become inert after initial setup.
+	// a JWT so the browser is immediately logged in. Both consult the install's
+	// bootstrap state, not just whether an account row exists, so they go inert
+	// once the install has been set up — and stay inert if the rows are later
+	// lost. A set-up install with no account is locked instead; see
+	// auth.AuthService.ReconcileBootstrap for the recovery.
 	r.HandleFunc("GET /api/v1/auth/setup", setupStatusHandler(authSvc))
 	r.HandleFunc("POST /api/v1/auth/setup", setupCreateHandler(authSvc))
 
@@ -2027,10 +2033,14 @@ Env vars:
                                OBSERVE_BACKUP_ENCRYPTION_KEY is unset
   OBSERVE_BACKUP_ENCRYPTION_KEY  Backup key (base64 of 32 bytes); backups
                                refuse to run without it or OBSERVE_SECRET_KEY
-  OBSERVE_ADMIN_USER           First-boot admin username (default: admin)
-  OBSERVE_ADMIN_PASSWORD       First-boot admin password; unset means no
-                               default — the /setup wizard creates the
-                               account on first visit instead
+  OBSERVE_ADMIN_USER           Admin username for first boot and for
+                               recovery (default: admin)
+  OBSERVE_ADMIN_PASSWORD       Admin password. Creates the account at first
+                               boot; unset means the /setup wizard creates
+                               it on first visit instead. Also recreates
+                               the account at startup when the install was
+                               set up but has none left — every dashboard
+                               request is refused until then
   OBSERVE_DEMO_MODE            "true" blocks write ops for public demos
   OBSERVE_SEED_DEMO            "true" enables first-boot demo seeding
                                (off by default; also on when demo mode is set)
@@ -2344,7 +2354,16 @@ func orAll(s string) string {
 
 // --- Setup wizard handlers (public) ---
 
-func setupStatusHandler(authSvc *auth.AuthService) http.HandlerFunc {
+// setupGate is what the setup wizard handlers need from *auth.AuthService: an
+// interface so the wizard's refusals are testable without a store.
+type setupGate interface {
+	OIDCEnabled() bool
+	InGracePeriod(ctx context.Context) (bool, error)
+	EnsureAdmin(ctx context.Context, username, password string) (bool, error)
+	Login(ctx context.Context, username, password string) (string, error)
+}
+
+func setupStatusHandler(authSvc setupGate) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -2352,22 +2371,25 @@ func setupStatusHandler(authSvc *auth.AuthService) http.HandlerFunc {
 		// local-account setup wizard must not advertise itself, or an
 		// unauthenticated caller who reaches the dashboard listener could
 		// bootstrap a local admin and bypass the IdP's admission policy.
-		// OIDC logins deliberately create no admin_users rows, so
-		// HasAdminUsers alone would wrongly answer needs_setup:true here.
+		// OIDC logins deliberately create no local account, so counting
+		// accounts alone would wrongly answer needs_setup:true here.
 		if authSvc.OIDCEnabled() {
 			w.Write([]byte(`{"needs_setup":false}`))
 			return
 		}
-		has, err := authSvc.HasAdminUsers(req.Context())
+		// The wizard is offered only to an install that has never been set
+		// up. Asked of the account count alone, this answered true for any
+		// set-up install whose account rows had vanished.
+		grace, err := authSvc.InGracePeriod(req.Context())
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			w.Write([]byte(`{"error":"db unavailable"}`))
 			return
 		}
-		if has {
-			w.Write([]byte(`{"needs_setup":false}`))
-		} else {
+		if grace {
 			w.Write([]byte(`{"needs_setup":true}`))
+		} else {
+			w.Write([]byte(`{"needs_setup":false}`))
 		}
 	}
 }
@@ -2445,7 +2467,7 @@ func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, dst any) 
 	return true
 }
 
-func setupCreateHandler(authSvc *auth.AuthService) http.HandlerFunc {
+func setupCreateHandler(authSvc setupGate) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		// Audit F01: public local-account bootstrap is closed while OIDC SSO
 		// is enabled — otherwise anyone who can reach the dashboard listener
@@ -2457,10 +2479,20 @@ func setupCreateHandler(authSvc *auth.AuthService) http.HandlerFunc {
 			return
 		}
 		// R02 (round 4): check whether setup is already complete BEFORE any
-		// body parsing or password hashing — on a claimed instance the route
+		// body parsing or password hashing — on a set-up instance the route
 		// is a fixed-cost conflict, not an unbounded-decode target. The
 		// authoritative atomic check remains inside EnsureAdmin.
-		if hasAdmins, err := authSvc.HasAdminUsers(req.Context()); err == nil && hasAdmins {
+		//
+		// "Complete" means the install has been set up, not that an account
+		// row happens to exist: an install that lost its rows is refused here
+		// like any other, so the wizard can never be re-run to take it over.
+		// A store that cannot answer refuses the request too.
+		grace, err := authSvc.InGracePeriod(req.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db unavailable")
+			return
+		}
+		if !grace {
 			writeJSONError(w, http.StatusConflict, "setup already complete")
 			return
 		}
@@ -5914,7 +5946,20 @@ type createUserInput struct {
 	Role     string `json:"role"`
 }
 
-func createUserHandler(svc *platform.UserService) neutron.HandlerFunc[createUserInput, platform.User] {
+// userCreator is the account-creation step createUserHandler needs from
+// *platform.UserService (an interface so the handler is testable without a
+// store).
+type userCreator interface {
+	Create(ctx context.Context, username, email, password, role, invitedBy string) (*platform.User, error)
+}
+
+// bootstrapClaimer records that an install has had a local account
+// (*auth.AuthService.MarkBootstrapped).
+type bootstrapClaimer interface {
+	MarkBootstrapped(ctx context.Context) error
+}
+
+func createUserHandler(svc userCreator, claims bootstrapClaimer) neutron.HandlerFunc[createUserInput, platform.User] {
 	return func(ctx context.Context, input createUserInput) (platform.User, error) {
 		if input.Username == "" || input.Password == "" {
 			return platform.User{}, neutron.ErrBadRequest("username and password required")
@@ -5932,6 +5977,22 @@ func createUserHandler(svc *platform.UserService) neutron.HandlerFunc[createUser
 			}
 			return platform.User{}, err
 		}
+		// This is the one way a local account comes to exist outside the
+		// bootstrap paths, which take the setup claim themselves. During the
+		// first-run grace period the route is open, so the first account can
+		// arrive this way — and an install with accounts but no claim is
+		// exactly what the gates would take for "never set up" once its rows
+		// went missing. Mark it now.
+		//
+		// After the insert, deliberately. A claim taken before an insert
+		// that then fails leaves a fresh install marked as set up with no
+		// account: locked out of its own setup wizard.
+		if err := claims.MarkBootstrapped(ctx); err != nil {
+			// The account exists. The claim is what keeps this install closed
+			// if its rows ever disappear, and startup backfills it on the
+			// next restart, so the caller is told what happened.
+			return platform.User{}, neutron.ErrInternal("account created, but the install could not be marked as set up; restart Observe to complete it")
+		}
 		return *user, nil
 	}
 }
@@ -5941,12 +6002,27 @@ type updateRoleInput struct {
 	Role   string `json:"role"`
 }
 
-func updateUserRoleHandler(svc *platform.UserService) neutron.HandlerFunc[updateRoleInput, neutron.Empty] {
+// roleUpdater is the role-change step updateUserRoleHandler needs from
+// *platform.UserService.
+type roleUpdater interface {
+	UpdateRole(ctx context.Context, userID, role string) error
+}
+
+func updateUserRoleHandler(svc roleUpdater) neutron.HandlerFunc[updateRoleInput, neutron.Empty] {
 	return func(ctx context.Context, input updateRoleInput) (neutron.Empty, error) {
 		if input.UserID == "" || input.Role == "" {
 			return neutron.Empty{}, neutron.ErrBadRequest("user_id and role required")
 		}
-		return neutron.Empty{}, svc.UpdateRole(ctx, input.UserID, input.Role)
+		if err := svc.UpdateRole(ctx, input.UserID, input.Role); err != nil {
+			if errors.Is(err, principals.ErrLastLocalAdmin) {
+				// A refusal the admin can act on, not a server fault. Without
+				// a local administrator nothing can be administered, and the
+				// password-reset recovery has no account to reset.
+				return neutron.Empty{}, neutron.ErrConflict("cannot demote the last local administrator; promote another account to admin first")
+			}
+			return neutron.Empty{}, err
+		}
+		return neutron.Empty{}, nil
 	}
 }
 
