@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -77,11 +78,46 @@ import (
 	"github.com/useteploy/teploy-observe/internal/views"
 )
 
-// Build metadata is injected by GoReleaser.
+// Build metadata is injected by GoReleaser (and by the Dockerfile's build
+// args). A plain `go build` leaves the defaults.
 var (
 	version = "dev"
 	commit  = "unknown"
 )
+
+// reportedCommit is the commit /healthz reports. Release builds carry it
+// through ldflags. A plain `go build` in a checkout does not, but Go stamps
+// the binary with the VCS revision itself, so that is used (security audit
+// 2026-12, O-1: from-source builds answered "unknown", and an operator
+// could not tell which commit was running). A modified tree is marked.
+func reportedCommit() string {
+	if commit != "unknown" {
+		return commit
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return commit
+	}
+	rev, modified := "", false
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return commit
+	}
+	if len(rev) > 12 {
+		rev = rev[:12]
+	}
+	if modified {
+		rev += "-dirty"
+	}
+	return rev
+}
 
 // otlpMaxBodyBytes caps a single OTLP export request. Higher than the 2 MiB
 // analytics-event cap because a legitimate span/metric/log batch is larger,
@@ -1710,7 +1746,7 @@ func main() {
 		// supervisor in the shipped deployment consumes it.
 		health := map[string]any{
 			"version":    version,
-			"commit":     commit,
+			"commit":     reportedCommit(),
 			"durability": durability,
 		}
 		// O01 (ADR §5.10): the errors counter block — independent counts
