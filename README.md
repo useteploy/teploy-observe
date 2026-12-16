@@ -150,6 +150,9 @@ carrying a forwarding header, and not from an address listed in
 listener, gets just the verdict and release version
 (`{"status":"ok","version":"v0.2.6"}`, or `"status":"fail"`) with the same
 status code; `observe upgrade` confirms a new binary through that version.
+A same-host relay that adds no forwarding header (socat, an SSH tunnel, a
+TCP-mode proxy) looks like a direct loopback caller, so don't publish the
+dashboard port through one; or list its address in `OBSERVE_TRUSTED_PROXIES`.
 
 ## Migrating from Sentry or PostHog
 

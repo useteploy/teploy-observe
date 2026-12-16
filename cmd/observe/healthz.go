@@ -37,6 +37,14 @@ func viaIngestListener(r *http.Request) bool {
 // is relaying someone else, and it says so either by being listed in
 // OBSERVE_TRUSTED_PROXIES or by adding X-Forwarded-For / X-Real-Ip /
 // Forwarded. Either way that caller is not local.
+//
+// Known limit: a same-host relay that does neither - a plain TCP forwarder
+// (socat, an SSH -L/-R tunnel, a TCP-mode load balancer or tunnel agent
+// without PROXY protocol) - is indistinguishable from a local caller, so
+// whoever reaches the dashboard port through it gets the detailed body.
+// Do not expose the dashboard listener through such a relay, or list the
+// relay's loopback address in OBSERVE_TRUSTED_PROXIES (which also stops
+// truly local probes from seeing details; they can send a token instead).
 func localPeer(r *http.Request, trusted []*net.IPNet) bool {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
