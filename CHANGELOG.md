@@ -4,6 +4,17 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+### Security
+
+- Outbound AI-query and scheduled-export requests now go through the SSRF
+  guard (private, loopback, link-local and CGNAT destinations refused at
+  dial time; allowlists `OBSERVE_AI_ENDPOINT_ALLOW_CIDRS` and
+  `OBSERVE_EXPORT_ALLOW_CIDRS`). The guarded transport does **not** use
+  `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`: these requests dial the
+  destination directly. An install that reached its LLM provider or object
+  store only through an egress proxy needs direct egress to it (or to an
+  allowlisted address) after upgrading.
+
 ## v0.2.5 — 2026-12-14
 
 ### Security

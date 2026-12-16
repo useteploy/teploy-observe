@@ -132,10 +132,6 @@ export default function OnboardPage() {
   // Entering step 2 with no key shown for the chosen site mints one
   // automatically: the snippet is useless without it (ingest rejects
   // keyless batches on any instance with keys provisioned).
-
-  // Entering step 2 with no key shown for the chosen site mints one
-  // automatically: the snippet is useless without it (ingest rejects
-  // keyless batches on any instance with keys provisioned).
   useEffect(() => {
     if (step === 2 && (!apiKey || keySiteId !== siteId) && !keyLoading) void generateKey();
   }, [step, siteId, apiKey, keySiteId]);
