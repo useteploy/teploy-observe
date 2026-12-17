@@ -34,6 +34,14 @@ All notable changes to Observe are recorded here.
 - Demoting the last local administrator (`POST
   /api/v1/platform/users/{user_id}/role`) answers `409` with the reason. The
   refusal is unchanged; it used to surface as a generic `500`.
+- A per-site cap changed while the server runs
+  (`PUT /api/v1/sites/{id}/ratelimit`) now reaches the pre-auth bucket for
+  known keys too. That bucket is sized from the largest site cap, and it
+  used to keep the size it had at startup until a restart, so raising a cap
+  let no more of that site's traffic through before the API-key lookup. It
+  is resized in place: clients keep what they have spent, tokens above a
+  lowered cap are dropped, and the rate stays at most a quarter of the
+  instance-wide pre-auth budget.
 
 ## v0.3.0 — 2026-12-16
 

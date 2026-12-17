@@ -54,3 +54,38 @@ func itoa(i int) string {
 	}
 	return string(b[n:])
 }
+
+// A cap change and the listener it raises are one step: the next change
+// waits until that listener has finished. A listener that has read the caps
+// can therefore never apply them after a later change has been made - the
+// order would leave the pre-auth known-key bucket at a cap that no longer
+// exists.
+func TestSiteCapChangeWaitsForThePreviousListener(t *testing.T) {
+	rl := NewRateLimiter(10, time.Second, 20)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	first, second := make(chan struct{}), make(chan struct{})
+	var applied []int // what each listener read, in the order they finished
+	rl.OnSiteCapsChanged(func() {
+		largest := rl.MaxSiteCap() // read the caps, as the pre-auth limiter does
+		if largest == 100 {
+			close(started)
+			<-release
+		}
+		applied = append(applied, largest)
+	})
+	go func() { rl.SetSiteCap("site", 100); close(first) }()
+	<-started
+	go func() { rl.SetSiteCap("site", 20); close(second) }()
+	select {
+	case <-second:
+		t.Fatal("a second cap change finished while the first one's listener was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-first
+	<-second
+	if len(applied) != 2 || applied[0] != 100 || applied[1] != 20 {
+		t.Fatalf("the listeners applied %v, want [100 20]: the last one must have read the caps in force", applied)
+	}
+}

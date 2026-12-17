@@ -38,6 +38,12 @@ type RateLimiter struct {
 	interval   time.Duration // refill interval
 	burst      int           // default max bucket size
 	siteLimits map[string]int
+
+	// capsMu serializes SetSiteCap with the listener it raises, so the
+	// listener for one change always finishes before the next change is
+	// made: it cannot apply a cap that a later change has already replaced.
+	capsMu        sync.Mutex
+	onCapsChanged func() // set by OnSiteCapsChanged, under capsMu
 }
 
 type bucket struct {
@@ -71,15 +77,63 @@ func NewRateLimiter(rate int, interval time.Duration, burst int) *RateLimiter {
 
 // SetSiteCap updates the rate limit for a specific site. 0 reverts to the
 // default. Applies to new buckets; existing buckets take the new cap on
-// next refill tick.
+// next refill tick. When the change moves the largest cap (MaxSiteCap), the
+// listener registered with OnSiteCapsChanged runs before this returns.
 func (rl *RateLimiter) SetSiteCap(siteID string, ratePerSecond int) {
+	rl.capsMu.Lock()
+	defer rl.capsMu.Unlock()
 	rl.mu.Lock()
-	defer rl.mu.Unlock()
+	before := rl.maxSiteCapLocked()
 	if ratePerSecond <= 0 {
 		delete(rl.siteLimits, siteID)
+	} else {
+		rl.siteLimits[siteID] = ratePerSecond
+	}
+	moved := rl.maxSiteCapLocked() != before
+	rl.mu.Unlock()
+	if moved && rl.onCapsChanged != nil {
+		rl.onCapsChanged()
+	}
+}
+
+// OnSiteCapsChanged registers fn to run after SetSiteCap moves the largest
+// per-site cap (MaxSiteCap): once per change, on the goroutine that made
+// it, after the cap is in effect for this limiter's own buckets. fn must
+// not call SetSiteCap on this limiter. Register it before the limiter
+// serves; the last registration wins.
+func (rl *RateLimiter) OnSiteCapsChanged(fn func()) {
+	rl.capsMu.Lock()
+	defer rl.capsMu.Unlock()
+	rl.onCapsChanged = fn
+}
+
+// SetDefault retunes the default rate and burst without replacing the
+// limiter: every bucket keeps its place in the table and the tokens it
+// holds, so a client that has spent its budget does not get it back because
+// the limit moved. Each bucket is first credited, at its old rate, for the
+// whole intervals since its last fill; the new rate applies from now, and
+// tokens above the new burst are dropped. An unchanged rate and burst
+// touches nothing. Buckets on a per-site cap (SetSiteCap) keep their limit.
+func (rl *RateLimiter) SetDefault(rate, burst int) {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	oldRate, oldBurst := rl.rate, rl.burst
+	if oldRate == rate && oldBurst == burst {
 		return
 	}
-	rl.siteLimits[siteID] = ratePerSecond
+	now := time.Now()
+	for el := rl.lru.Front(); el != nil; el = el.Next() {
+		b := el.Value.(*bucket)
+		if b.rate != oldRate || b.cap != oldBurst {
+			continue // on a per-site cap
+		}
+		rl.fillLocked(b, now)
+		b.lastFill, b.rate, b.cap = now, rate, burst
+		if b.tokens > burst {
+			b.tokens = burst
+		}
+	}
+	rl.rate, rl.burst = rate, burst
 }
 
 // MaxSiteCap is the largest per-site cap set with SetSiteCap, or the
@@ -87,6 +141,10 @@ func (rl *RateLimiter) SetSiteCap(siteID string, ratePerSecond int) {
 func (rl *RateLimiter) MaxSiteCap() int {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
+	return rl.maxSiteCapLocked()
+}
+
+func (rl *RateLimiter) maxSiteCapLocked() int {
 	m := rl.rate
 	for _, c := range rl.siteLimits {
 		if c > m {
@@ -207,6 +265,13 @@ func (rl *RateLimiter) refillLocked(key string, rate, cap int) *bucket {
 			b.tokens = cap
 		}
 	}
+	rl.fillLocked(b, now)
+	return b
+}
+
+// fillLocked adds the tokens b earned since its last fill, at b's own rate
+// and capped at b.cap; whole intervals only. Caller must hold rl.mu.
+func (rl *RateLimiter) fillLocked(b *bucket, now time.Time) {
 	elapsed := now.Sub(b.lastFill)
 	if refill := int(elapsed/rl.interval) * b.rate; refill > 0 {
 		b.tokens += refill
@@ -215,7 +280,6 @@ func (rl *RateLimiter) refillLocked(key string, rate, cap int) *bucket {
 		}
 		b.lastFill = now
 	}
-	return b
 }
 
 // cleanup drops buckets unused for five minutes, oldest first.

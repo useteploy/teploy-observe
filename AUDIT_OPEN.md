@@ -117,8 +117,16 @@ error during a slug lookup answers 503 with Retry-After, only a real miss
 404s (5); the link index is replaced on reload, so a restore removes links,
 and the restore guide says to restart the server (6). Documented, not
 changed: a header-less same-host TCP relay counts as a local /healthz caller
-(7). Still not changed: the known-key bucket size is read from the site caps
-at boot, so a site cap raised at runtime takes effect for it on restart.
+(7). The known-key bucket size was read from the site caps at boot, so a
+cap changed at runtime reached it only after a restart; closed on
+`fix/known-key-bucket-live`, with regression tests in internal/ingest and
+cmd/observe: the bucket now follows the post-auth limiter, as the per-site
+buckets do. A cap change that moves the largest one retunes it in place
+before the request returns - up or down, still at most a quarter of the
+global rate - and every client keeps what it has spent (tokens above a
+lowered burst are dropped; a raise refills nothing). It cannot move on a
+change the store refused: it reads the same in-memory caps as the per-site
+buckets, which are written only after the store accepts.
 
 Open, outside this repository's code: O-8 (Nucleus on a shared network with
 the insecure-mode flags set: deploy config), D-3 (bootstrap credentials in
