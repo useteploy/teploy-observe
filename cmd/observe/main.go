@@ -938,10 +938,10 @@ func main() {
 		logger.Warn("could not load per-site ratelimits", "err", err)
 	}
 	// A known key gets the largest site cap per (key, /64) before auth,
-	// clamped to a quarter of the global pre-auth rate. Caps raised later
-	// take effect after a restart; the post-auth per-site limiter follows
-	// them at once.
-	preAuthLimiter.SetKnownKeyRate(rateLimiter.MaxSiteCap())
+	// clamped to a quarter of the global pre-auth rate. From here on the
+	// bucket follows the caps: one raised or lowered while the server runs
+	// moves the per-site buckets and this one together, with no restart.
+	preAuthLimiter.TrackSiteCaps(rateLimiter)
 	r.HandleFunc("OPTIONS /api/v1/{path...}", ingestPreflight)
 	apiKeyMW := auth.APIKeyAuthMiddleware(keyGuard)
 	// Every public ingest route is bounded by ingestDeadline (see
@@ -2780,7 +2780,14 @@ type setSiteRatelimitResult struct {
 	RatePerSecond int    `json:"rate_per_second"`
 }
 
-func setSiteRatelimitHandler(siteSvc *sites.SiteService, rl *ingest.RateLimiter) neutron.HandlerFunc[setSiteRatelimitInput, setSiteRatelimitResult] {
+// siteRatelimitSetter is what setSiteRatelimitHandler needs from
+// *sites.SiteService (an interface so the handler can be tested without a
+// store).
+type siteRatelimitSetter interface {
+	SetRatelimit(ctx context.Context, siteID string, ratePerSecond int) error
+}
+
+func setSiteRatelimitHandler(siteSvc siteRatelimitSetter, rl *ingest.RateLimiter) neutron.HandlerFunc[setSiteRatelimitInput, setSiteRatelimitResult] {
 	return func(ctx context.Context, input setSiteRatelimitInput) (setSiteRatelimitResult, error) {
 		if input.SiteID == "" {
 			return setSiteRatelimitResult{}, neutron.ErrBadRequest("site_id is required")
@@ -2788,9 +2795,13 @@ func setSiteRatelimitHandler(siteSvc *sites.SiteService, rl *ingest.RateLimiter)
 		if input.RatePerSecond < 0 {
 			return setSiteRatelimitResult{}, neutron.ErrBadRequest("rate_per_second must be >= 0")
 		}
+		// Store first: a change the store refused must move no limiter.
 		if err := siteSvc.SetRatelimit(ctx, input.SiteID, input.RatePerSecond); err != nil {
 			return setSiteRatelimitResult{}, err
 		}
+		// Both limiters take the cap now: the per-site buckets here, the
+		// pre-auth known-key bucket through the change this raises when it
+		// moves the largest cap.
 		rl.SetSiteCap(input.SiteID, input.RatePerSecond)
 		return setSiteRatelimitResult(input), nil
 	}

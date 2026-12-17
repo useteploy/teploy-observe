@@ -19,7 +19,10 @@ type PreAuthLimiter struct {
 	perIP  *RateLimiter
 	global *RateLimiter
 	// known buckets requests that carry a valid API key per (key, client
-	// /64), in place of the per-IP bucket (see KnownKey).
+	// /64), in place of the per-IP bucket (see KnownKey). NewPreAuthLimiter
+	// creates it once and SetKnownKeyRate only retunes it, so its size can
+	// follow the site caps while requests are in flight without dropping
+	// what any client has spent.
 	known *RateLimiter
 	// KnownKey, when set, reports from memory whether the request carries a
 	// valid API key (authguard's key index) and returns an identifier for
@@ -53,8 +56,11 @@ func NewPreAuthLimiter(perIPRate, globalRate int) *PreAuthLimiter {
 }
 
 // SetKnownKeyRate sets the per-(key, /64) rate for requests with a known
-// key - normally the largest per-site cap - clamped to a quarter of the
-// global rate (and to at least 1). Call it before serving.
+// key - normally the largest per-site cap, see TrackSiteCaps - clamped to
+// a quarter of the global rate (and to at least 1). It may be called while
+// the limiter serves: the bucket is retuned in place (RateLimiter.SetDefault),
+// so every client keeps the budget it has spent and only tokens above the
+// new burst are dropped.
 func (p *PreAuthLimiter) SetKnownKeyRate(rate int) {
 	if p.global != nil {
 		if quarter := p.global.rate / 4; rate > quarter {
@@ -64,7 +70,34 @@ func (p *PreAuthLimiter) SetKnownKeyRate(rate int) {
 	if rate < 1 {
 		rate = 1
 	}
-	p.known = NewRateLimiter(rate, time.Second, rate*2)
+	if p.known == nil { // the first call, from NewPreAuthLimiter
+		p.known = NewRateLimiter(rate, time.Second, rate*2)
+		return
+	}
+	p.known.SetDefault(rate, rate*2)
+}
+
+// TrackSiteCaps makes the known-key bucket follow the per-site caps of rl,
+// the post-auth limiter: it takes rl's largest cap now and again whenever a
+// cap change (SetSiteCap) moves it. A cap raised or lowered while the
+// server runs therefore reaches pre-auth ingest without a restart, as it
+// reaches the per-site buckets. The two limiters read one in-memory table,
+// which is only written after the store accepted the change, so a change
+// the store refused moves neither.
+func (p *PreAuthLimiter) TrackSiteCaps(rl *RateLimiter) {
+	rl.OnSiteCapsChanged(func() { p.SetKnownKeyRate(rl.MaxSiteCap()) })
+	p.SetKnownKeyRate(rl.MaxSiteCap())
+}
+
+// KnownKeyRate is the per-(key, /64) rate in force for requests with a
+// known key: what SetKnownKeyRate settled on, after its clamps.
+func (p *PreAuthLimiter) KnownKeyRate() int {
+	if p == nil || p.known == nil {
+		return 0
+	}
+	p.known.mu.Lock()
+	defer p.known.mu.Unlock()
+	return p.known.rate
 }
 
 // Allow reports whether a request from ip may proceed to key validation.
