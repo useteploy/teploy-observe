@@ -92,7 +92,7 @@ type Buffer struct {
 	flushInterval    time.Duration
 	// Overload control (perfbudget flush spiral): one flush writes at most
 	// batchLimit events under flushTimeout. The limit halves after a failed
-	// attempt and doubles back after a full successful one, so a store that
+	// attempt and grows back 25% after each full successful one, so a store that
 	// slows down gets batches it can finish instead of an ever-larger merged
 	// backlog under the same deadline. Failed attempts back off
 	// exponentially; flushFailing is reported at /healthz.
@@ -639,7 +639,12 @@ func (b *Buffer) Avail() int {
 // batch finishing first could checkpoint past an earlier, still un-inserted
 // batch and drop it on crash.
 func (b *Buffer) Flush() {
-	for {
+	// Bounded by what is queued now, so callers do not chase events that
+	// keep arriving under sustained load.
+	// Each successful attempt writes at least minFlushBatch events (or all
+	// that are queued).
+	attempts := b.Len()/minFlushBatch + 1
+	for i := 0; i < attempts; i++ {
 		remaining, err := b.flushOnce()
 		if err != nil || remaining == 0 {
 			return
@@ -1027,9 +1032,9 @@ func (b *Buffer) insertGroup(ctx context.Context, group []Event) error {
 			if err != nil {
 				return err
 			}
-			if inRecent != nil {
-				toRecent = append(toRecent, dedupePending(stored, inRecent)...)
-			}
+			// A failed lookup fails open here too: a possible duplicate in
+			// the 7-day table beats leaving the event missing from it.
+			toRecent = append(toRecent, dedupePending(stored, inRecent)...)
 		}
 	}
 	if err := insertRows(ctx, sqlc, "events", eventsColList, eventsCols, toEvents, eventArgs); err != nil {

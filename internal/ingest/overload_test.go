@@ -245,6 +245,7 @@ func TestBuffer_InFlightCountsAgainstCapacity(t *testing.T) {
 	}
 	close(release)
 	<-done
+	buf.Flush() // the two admitted during the first flush
 	if st := buf.Stats(); st.RefusedFull != 3 || st.InFlight != 0 || st.Pending != 0 {
 		t.Fatalf("stats after flush: %+v", st)
 	}
