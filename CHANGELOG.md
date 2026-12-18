@@ -45,6 +45,39 @@ All notable changes to Observe are recorded here.
 
 ### Fixed
 
+- **Event ingest no longer stalls under load.** Under sustained load the
+  events flush timed out on every attempt and requeued the failed batch
+  together with everything admitted meanwhile. Nothing more was written,
+  and the backlog grew until the byte budget stopped it (hundreds of
+  thousands of events in the weekly perf run). Three causes:
+  - each 50-row transaction's COMMIT cost grew with the size of the
+    events table, a Nucleus behaviour (recorded in `AUDIT_OPEN.md`);
+  - every flush tried to write the whole backlog at once;
+  - events held by a running flush did not count against the queue limit.
+
+  The flush now writes auto-committed batches with no explicit
+  transaction, so the cost per row stays flat. `events` and
+  `events_recent` are reconciled on retry and on WAL replay instead of
+  being committed together. Each flush writes at most 5,000 events,
+  halves that after a failure and backs off (up to 30 s). Events in flight
+  count against `OBSERVE_BUFFER_SIZE`, so overload is refused with `429`
+  instead of queued without limit. On the GitHub runner benchmark,
+  sustained ingest went from 850 to 1,768 events/s, with every accepted
+  event committed (before: 84k of 510k).
+- **`/healthz` shows the events write path.** The `events` block now
+  reports `committed`, `pending`, `in_flight`, `refused_full`,
+  `flush_failing`, `consecutive_failures`, `flush_failures`,
+  `last_flush_error` and `batch_limit`. While event flushes are failing,
+  readiness reports `flush-failing` (`503`), as the errors path already did.
+- **The perf budget measures what it claims.** The bench reads every
+  response body: unread bodies used to make it open a new connection per
+  request and run out of ports. It reports status counts and the rate it
+  offered, and it can pace requests at a fixed rate (`-rate`) or send
+  SDK-style event ids (`-event-ids`). `scripts/perfbudget.sh` offers a
+  fixed rate, counts every non-2xx response as a failure, and fails unless
+  every accepted event reaches the database afterwards. The weekly
+  workflow's floor is calibrated to the GitHub runner, with 10,000
+  events/s kept as the real-hardware goal (`docs/operations/perf-budget.md`).
 - **Retention no longer stalls on tables that keep superseded versions.**
   `service_stats` (and the other `replacing_mergetree` tables) keep older
   versions of a row until the engine merges them. Retention selected one
