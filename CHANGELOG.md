@@ -43,6 +43,22 @@ All notable changes to Observe are recorded here.
   lowered cap are dropped, and the rate stays at most a quarter of the
   instance-wide pre-auth budget.
 
+### Fixed
+
+- **Retention no longer stalls on tables that keep superseded versions.**
+  `service_stats` (and the other `replacing_mergetree` tables) keep older
+  versions of a row until the engine merges them. Retention selected one
+  row per identity and then deleted every physical version, and a guard
+  refused any delete that removed more rows than it had selected: startup
+  logged `retention: service_stats DELETE exposed N physical rows`, rolled
+  back, and every later run picked the same rows, so that table's retention
+  never ran again and it grew without bound. Deleting every version of an
+  expired row is the policy (the retention column is part of the row's
+  identity), so the guard now only enforces the per-statement physical
+  budget (5,000 rows), retrying with fewer rows when superseded versions
+  push a chunk over it. The DELETE also repeats the policy predicate, so it
+  can only ever remove rows the policy selected.
+
 ## v0.3.0 — 2026-12-16
 
 December 2026 security audit release.
