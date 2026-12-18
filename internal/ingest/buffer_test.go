@@ -90,7 +90,7 @@ func TestBuffer_FlushFailureRequeueKeepsAllUnderPressure(t *testing.T) {
 		buf.events = append(buf.events, ev(id))
 	}
 
-	buf.requeueFailed([]Event{ev("e1"), ev("e2"), ev("e3")}, 0, 0)
+	buf.requeueFailed([]Event{ev("e1"), ev("e2"), ev("e3")}, nil, 0, 0)
 
 	if got := buf.Len(); got != 7 {
 		t.Fatalf("all failed-batch events must survive under pressure: %d of 7", got)

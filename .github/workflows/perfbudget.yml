@@ -1,10 +1,15 @@
 name: Perf Budget
 
-# Weekly runner regression budget: 10k events/sec over 10 minutes with
-# <50ms p95 ingest latency. These ubuntu-latest processes are unconstrained;
-# this does not establish the separate 1vCPU/2GB deployment target. Runs weekly so a regression shows up before the
-# next release tag, and on-demand via workflow_dispatch when investigating
-# a suspected slowdown.
+# Weekly regression floor for the events ingest path on a GitHub-hosted
+# ubuntu-latest runner: the bench OFFERS a fixed rate (open loop) for 10
+# minutes and the run passes only if that rate succeeded with <1% failed
+# requests (429/503/transport errors all count), p95 stayed in budget, and
+# every accepted event reached Nucleus afterwards (the backlog drains). The
+# floor is calibrated to this runner (docs/operations/perf-budget.md); the
+# 10k events/sec roadmap target is a real-hardware goal and is not what a
+# shared runner can establish. Runs weekly so a regression shows up before
+# the next release tag, and on-demand via workflow_dispatch (any branch)
+# when investigating a suspected slowdown or recalibrating.
 #
 # Not wired into CI on push/PR — a 10-minute soak is too slow for PR
 # feedback. Use the manual trigger with a shorter duration to smoke-test
@@ -18,13 +23,25 @@ on:
         required: false
         default: '600s'
       concurrency:
-        description: 'Concurrent workers'
+        description: 'Concurrent workers (must be able to carry the offered rate)'
         required: false
-        default: '128'
+        default: '256'
       min_rps:
-        description: 'Minimum req/s to pass'
+        description: 'Minimum successful req/s to pass (runner floor; 10000 is the real-hardware goal)'
         required: false
-        default: '10000'
+        default: '2000'
+      rate:
+        description: 'Offered req/s (empty = 2% above min_rps; 0 = closed loop, measures the ceiling)'
+        required: false
+        default: ''
+      event_ids:
+        description: '1 = send SDK-style producer event_ids (the dedupe path browser/Python SDK traffic takes)'
+        required: false
+        default: '0'
+      nucleus_max_memory_mb:
+        description: 'NUCLEUS_MAX_MEMORY_MB for the engine (runner has ~16 GB)'
+        required: false
+        default: '4096'
       max_p95_ms:
         description: 'Maximum p95 latency in ms'
         required: false
@@ -43,10 +60,16 @@ jobs:
     timeout-minutes: 45
     env:
       BUDGET_DURATION:     ${{ github.event.inputs.duration     || '600s' }}
-      BUDGET_CONCURRENCY:  ${{ github.event.inputs.concurrency  || '128' }}
-      BUDGET_MIN_RPS:      ${{ github.event.inputs.min_rps      || '10000' }}
+      BUDGET_CONCURRENCY:  ${{ github.event.inputs.concurrency  || '256' }}
+      BUDGET_MIN_RPS:      ${{ github.event.inputs.min_rps      || '2000' }}
+      BUDGET_RATE:         ${{ github.event.inputs.rate         || '' }}
+      BUDGET_EVENT_IDS:    ${{ github.event.inputs.event_ids    || '0' }}
       BUDGET_MAX_P95_MS:   ${{ github.event.inputs.max_p95_ms   || '50' }}
       BUDGET_MAX_FAIL_PCT: ${{ github.event.inputs.max_fail_pct || '1' }}
+      # The engine's default 512 MB budget leaves a 16 MB buffer pool; the
+      # runner has ~16 GB. Commit cost did not change with it (measured),
+      # but the bench should not be starved by a default meant for small VMs.
+      NUCLEUS_MAX_MEMORY_MB: ${{ github.event.inputs.nucleus_max_memory_mb || '4096' }}
     steps:
       - uses: actions/checkout@v4
         # actions/checkout's own `submodules: true` still runs `git submodule
@@ -101,6 +124,18 @@ jobs:
           NUCLEUS_BIN="$PWD/Neutron/nucleus/target/release/nucleus"
           OBSERVE_BIN="$PWD/observe"
 
+          if [ -z "$BUDGET_RATE" ]; then
+            BUDGET_RATE=$(awk -v m="$BUDGET_MIN_RPS" 'BEGIN { printf "%d", m * 1.02 + 1 }')
+            echo "BUDGET_RATE=$BUDGET_RATE" >> "$GITHUB_ENV"
+          fi
+          echo "Engine memory budget: ${NUCLEUS_MAX_MEMORY_MB} MB; offered rate: ${BUDGET_RATE} req/s (0 = closed loop)" >> "$GITHUB_STEP_SUMMARY"
+          # Pre-auth global ceiling (its quarter bounds one key from one
+          # address): far above the target, disabled for closed-loop runs.
+          if [ "$BUDGET_RATE" -eq 0 ]; then
+            GLOBAL_CAP=0
+          else
+            GLOBAL_CAP=$(( (BUDGET_MIN_RPS > BUDGET_RATE ? BUDGET_MIN_RPS : BUDGET_RATE) * 20 + 4000 ))
+          fi
           NUCLEUS_ALLOW_NO_AUTH=1 "$NUCLEUS_BIN" start --no-tls --port 5432 --data /tmp/perfbudget/data/nucleus \
             >/tmp/perfbudget/nucleus.log 2>&1 &
           echo $! > /tmp/perfbudget/nucleus.pid
@@ -121,6 +156,7 @@ jobs:
           OBSERVE_ADDR=127.0.0.1:3000 \
           OBSERVE_DATA_DIR=/tmp/perfbudget/data \
           OBSERVE_JWT_SECRET="perfbudget-ci-secret-not-for-prod" \
+          OBSERVE_INGEST_GLOBAL_RATE_LIMIT="$GLOBAL_CAP" \
           "$OBSERVE_BIN" >/tmp/perfbudget/observe.log 2>&1 &
           echo $! > /tmp/perfbudget/observe.pid
 
@@ -146,9 +182,16 @@ jobs:
           TOKEN=$(python3 -c 'import json; r=json.load(open("/tmp/perfbudget/login.json")); t=r["token"]; assert isinstance(t,str) and t; print(t)')
           echo "::add-mask::$TOKEN"
 
-          # Raise per-site cap above the bench target so the rate limiter
-          # doesn't become the bottleneck under measurement.
-          CAP=$(( BUDGET_MIN_RPS * 5 ))
+          # Raise the per-site cap (and, at boot, the pre-auth global
+          # ceiling, whose quarter bounds one key from one address) above
+          # the bench target so the limiters are not what gets measured.
+          # Any 429 still counts as a failed request.
+          RATE=${BUDGET_RATE:-0}
+          TARGET=$(( BUDGET_MIN_RPS > RATE ? BUDGET_MIN_RPS : RATE ))
+          CAP=$(( TARGET * 5 + 1000 ))
+          if [ "$RATE" -eq 0 ]; then
+            CAP=1000000 # closed loop: measure the ceiling, not the limiter
+          fi
           curl --fail-with-body -sS --max-time 30 -X PUT \
             -H "Authorization: Bearer $TOKEN" \
             -H 'Content-Type: application/json' \
@@ -198,8 +241,18 @@ jobs:
           total = r.get("total_requests", 0)
           failed = r.get("failed_requests", 0)
           fp = (failed / total * 100) if total else 0
+          try:
+              drain = json.load(open("bench_drain.json"))
+          except OSError:
+              drain = {}
+          ev = drain.get("events") or {}
           rows = [
-              ("throughput (req/s)", f"{r.get('throughput_rps', 0):.0f}", f">= {os.environ['BUDGET_MIN_RPS']}"),
+              ("throughput (successful req/s)", f"{r.get('throughput_rps', 0):.0f}", f">= {os.environ['BUDGET_MIN_RPS']}"),
+              ("offered (req/s)",    f"{r.get('offered_rps', 0):.0f}",    f"target {os.environ.get('BUDGET_RATE') or '-'} (0 = closed loop)"),
+              ("status counts",      str(r.get("status_counts", {})),     "—"),
+              ("backlog drained",    f"{drain.get('drained')} in {drain.get('seconds')}s", "True"),
+              ("events accepted / committed", f"{ev.get('accepted')} / {ev.get('committed')}", "equal"),
+              ("refused_full / flush_failures", f"{ev.get('refused_full')} / {ev.get('flush_failures')}", "—"),
               ("p50 latency (ms)",   f"{r.get('latency_p50_ms', 0):.2f}", "—"),
               ("p95 latency (ms)",   f"{r.get('latency_p95_ms', 0):.2f}", f"<= {os.environ['BUDGET_MAX_P95_MS']}"),
               ("p99 latency (ms)",   f"{r.get('latency_p99_ms', 0):.2f}", "—"),
@@ -218,10 +271,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bench_results
-          path: bench_results.json
+          path: |
+            bench_results.json
+            bench_drain.json
 
-      - name: Upload service logs on failure
-        if: failure()
+      - name: Upload service logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: service-logs

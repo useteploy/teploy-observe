@@ -56,6 +56,13 @@ type Event struct {
 	// with (git sha, semver, etc.). Empty means the SDK didn't supply
 	// one. Used by the session rollup to stamp sessions.release_tag.
 	ReleaseTag string `json:"release_tag,omitempty"`
+	// minted marks an event whose id this process generated at admission
+	// and that has never been offered to the database. Such an id cannot
+	// exist in storage yet, so its first flush skips the existence lookup.
+	// It is deliberately not serialized: an event replayed from the WAL, or
+	// requeued after a failed attempt (whose commit may have landed), goes
+	// through the full lookup.
+	minted bool
 }
 
 // Buffer is a ring buffer that accumulates events and batch-inserts them
@@ -63,19 +70,48 @@ type Event struct {
 // crash recovery: events pushed since the last successful flush are replayed
 // after a restart.
 type Buffer struct {
-	erasureLookup    func(context.Context, string, string) (bool, error)
-	mu               sync.Mutex
-	events           []Event
-	eventBytes       []int
+	erasureLookup func(context.Context, string, string) (bool, error)
+	mu            sync.Mutex
+	events        []Event
+	eventBytes    []int
+	// eventOffs[i] is the WAL offset just past the frame holding events[i]
+	// (zero without a WAL). A flush that takes a prefix of the buffer
+	// checkpoints only the frames it fully covers.
+	eventOffs []int64
+	// inFlight counts events detached by a running flush. They stay on the
+	// count budget (maxSize) until their outcome is known: without that, a
+	// stalled flush let admission refill the whole buffer behind it and the
+	// requeue then stacked the two, so the backlog grew by maxSize per
+	// failed attempt until only the byte budget stopped it.
+	inFlight         int
 	bufferedBytes    int64
 	inFlightBytes    int64
 	maxSize          int
 	maxBufferedBytes int64
 	flushSize        int
 	flushInterval    time.Duration
-	db               *nucleus.Client
-	logger           *slog.Logger
-	stopCh           chan struct{}
+	// Overload control (perfbudget flush spiral): one flush writes at most
+	// batchLimit events under flushTimeout. The limit halves after a failed
+	// attempt and doubles back after a full successful one, so a store that
+	// slows down gets batches it can finish instead of an ever-larger merged
+	// backlog under the same deadline. Failed attempts back off
+	// exponentially; flushFailing is reported at /healthz.
+	batchLimit    int
+	maxBatch      int
+	flushTimeout  time.Duration
+	failures      int
+	nextAttempt   time.Time
+	flushFailing  bool
+	lastFlushErr  string
+	flushFailures atomic.Int64
+	refusedFull   atomic.Int64
+	committed     atomic.Int64
+	// write stores one detached batch; nil means insertBatch. Tests swap in
+	// a fake store.
+	write  func(context.Context, []Event) (int, error)
+	db     *nucleus.Client
+	logger *slog.Logger
+	stopCh chan struct{}
 	// flushCh coalesces size-triggered flush wakeups: capacity one, so any
 	// number of above-threshold Pushes while an insertion is in flight
 	// collapse into a single pending wakeup instead of piling up goroutines
@@ -133,16 +169,70 @@ type BufferStats struct {
 	Accepted          int64 `json:"accepted"`
 	DurablyAcked      int64 `json:"durably_acked"`
 	ReplayedOnRestart int64 `json:"replayed_on_restart"`
+	// Write-path state: committed counts events the flush stored; pending
+	// is queued, in_flight is held by a running flush; refused_full counts
+	// events shed with 429 because the queue was full (load shedding, not
+	// loss: nothing refused was acknowledged).
+	Committed   int64 `json:"committed"`
+	Pending     int   `json:"pending"`
+	InFlight    int   `json:"in_flight"`
+	RefusedFull int64 `json:"refused_full"`
+	// flush_failing is true while the latest flush attempt failed;
+	// consecutive_failures counts them and flush_failures is the lifetime
+	// total. batch_limit is the current per-flush cap (it shrinks while the
+	// store cannot keep up).
+	FlushFailing        bool   `json:"flush_failing"`
+	ConsecutiveFailures int    `json:"consecutive_failures"`
+	FlushFailures       int64  `json:"flush_failures"`
+	LastFlushError      string `json:"last_flush_error,omitempty"`
+	BatchLimit          int    `json:"batch_limit"`
 }
 
-// Stats returns a snapshot of the admission counters.
+// Stats returns a snapshot of the admission and write-path counters.
 func (b *Buffer) Stats() BufferStats {
+	b.mu.Lock()
+	pending, inFlight := len(b.events), b.inFlight
+	failing, failures, lastErr, limit := b.flushFailing, b.failures, b.lastFlushErr, b.batchLimit
+	b.mu.Unlock()
 	return BufferStats{
-		Accepted:          b.accepted.Load(),
-		DurablyAcked:      b.durablyAcked.Load(),
-		ReplayedOnRestart: b.replayedOnRestart.Load(),
+		Accepted:            b.accepted.Load(),
+		DurablyAcked:        b.durablyAcked.Load(),
+		ReplayedOnRestart:   b.replayedOnRestart.Load(),
+		Committed:           b.committed.Load(),
+		Pending:             pending,
+		InFlight:            inFlight,
+		RefusedFull:         b.refusedFull.Load(),
+		FlushFailing:        failing,
+		ConsecutiveFailures: failures,
+		FlushFailures:       b.flushFailures.Load(),
+		LastFlushError:      lastErr,
+		BatchLimit:          limit,
 	}
 }
+
+// FlushFailing reports whether the latest flush attempt failed (readiness).
+func (b *Buffer) FlushFailing() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.flushFailing
+}
+
+const (
+	// defaultMaxFlushBatch caps the events one flush writes. Sized so a
+	// healthy store finishes it far inside defaultFlushTimeout; the adaptive
+	// limit shrinks it when the store slows down.
+	defaultMaxFlushBatch = 5000
+	// minFlushBatch is the floor the adaptive limit halves down to: one
+	// insert statement's worth.
+	minFlushBatch = insertChunkRows
+	// defaultFlushTimeout bounds one flush attempt.
+	defaultFlushTimeout = 10 * time.Second
+	// maxFlushBackoff caps the exponential retry delay after failures.
+	maxFlushBackoff = 30 * time.Second
+	// stopDrainBudget bounds how long Stop keeps flushing the backlog; what
+	// is left stays in the WAL and replays on the next start.
+	stopDrainBudget = 30 * time.Second
+)
 
 // defaultMaxBufferedBytes bounds the queued+in-flight serialized bytes
 // (AUD-015, round 2). Count-based caps alone let many individually legal
@@ -170,6 +260,9 @@ func NewBuffer(db *nucleus.Client, maxSize, flushSize int, flushInterval time.Du
 		maxBufferedBytes: defaultMaxBufferedBytes,
 		flushSize:        flushSize,
 		flushInterval:    flushInterval,
+		batchLimit:       defaultMaxFlushBatch,
+		maxBatch:         defaultMaxFlushBatch,
+		flushTimeout:     defaultFlushTimeout,
 		db:               db,
 		logger:           logger,
 		stopCh:           make(chan struct{}),
@@ -269,10 +362,15 @@ type eventKey struct {
 }
 
 // existingEventKeys returns which of the given (site, event_id) pairs are
-// already stored in events, with a timestamp floor so the lookup stays
-// bounded (see flushDedupeHorizon). Used by the flush-time dedup
-// (filterUncommitted), which also covers WAL recovery (TO-014).
-func existingEventKeys(ctx context.Context, sqlc *nucleus.SQLModel, events []Event, minTS int64, logger *slog.Logger) map[eventKey]struct{} {
+// already stored in table (events or events_recent), with a timestamp floor
+// so the lookup stays bounded (see flushDedupeHorizon). Used by the
+// flush-time dedup (reconcile), which also covers WAL recovery (TO-014).
+//
+// A failed lookup fails OPEN (nil map, every candidate kept: a possible
+// duplicate beats certain loss) unless the flush deadline itself expired,
+// which is returned so the caller stops instead of issuing writes on a
+// context that is already done.
+func existingEventKeys(ctx context.Context, sqlc *nucleus.SQLModel, table string, events []Event, minTS int64, logger *slog.Logger) (map[eventKey]struct{}, error) {
 	existing := make(map[eventKey]struct{}, len(events))
 	type keyRow struct {
 		SiteID  string `db:"site_id"`
@@ -293,21 +391,23 @@ func existingEventKeys(ctx context.Context, sqlc *nucleus.SQLModel, events []Eve
 			args = append(args, e.EventID)
 		}
 		q := fmt.Sprintf(
-			"SELECT site_id, event_id FROM events WHERE timestamp >= $1 AND event_id IN (%s)",
-			strings.Join(ph, ","))
+			"SELECT site_id, event_id FROM %s WHERE timestamp >= $1 AND event_id IN (%s)",
+			table, strings.Join(ph, ","))
 		rows, err := nucleus.Query[keyRow](ctx, sqlc, q, args...)
 		if err != nil {
-			// Fail open: keep all pending (durability over dedup).
-			if logger != nil {
-				logger.Warn("ingest: event-id dedup lookup failed, keeping all candidates", "err", err)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("event-id lookup in %s: %w", table, err)
 			}
-			return nil
+			if logger != nil {
+				logger.Warn("ingest: event-id dedup lookup failed, keeping all candidates", "table", table, "err", err)
+			}
+			return nil, nil
 		}
 		for _, r := range rows {
 			existing[eventKey(r)] = struct{}{}
 		}
 	}
-	return existing
+	return existing, nil
 }
 
 // Start begins the periodic flush loop. Idempotent-safe: a second Start is
@@ -339,23 +439,42 @@ func (b *Buffer) Start() {
 		for {
 			select {
 			case <-ticker.C:
-				b.Flush()
+				b.flushIfDue()
 			case <-b.flushCh:
 				// Audit F10: ONE bounded attempt per wakeup. The old inner
 				// loop re-flushed while len(events) >= flushSize without
 				// selecting on stopCh — a failing flush requeues its batch,
 				// the threshold stayed true, and the worker spun in a tight
-				// livelock no Stop could interrupt. A failed flush is now
-				// retried by the next coalesced wakeup (a Push above
-				// threshold re-signals) or by the ticker, which bounds the
-				// retry rate at the configured flush interval.
-				b.Flush()
+				// livelock no Stop could interrupt. A successful flush that
+				// leaves a full batch behind re-signals this channel, so the
+				// backlog drains at store speed while Stop stays reachable;
+				// a failed one waits out its backoff.
+				b.flushIfDue()
 			case <-b.stopCh:
-				b.Flush() // final flush
+				// Final drain on this goroutine, under its panic guard.
+				b.drain()
 				return
 			}
 		}
 	}()
+}
+
+// flushIfDue runs one bounded flush attempt unless a previous failure's
+// backoff is still running, and keeps a large backlog draining.
+func (b *Buffer) flushIfDue() {
+	b.mu.Lock()
+	wait := time.Now().Before(b.nextAttempt)
+	b.mu.Unlock()
+	if wait {
+		return
+	}
+	remaining, err := b.flushOnce()
+	if err == nil && remaining >= b.flushSize {
+		select {
+		case b.flushCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Stop signals the flush loop to exit and waits for the final flush.
@@ -375,7 +494,7 @@ func (b *Buffer) Stop() {
 		b.mu.Unlock()
 		b.wg.Wait()
 		if b.WorkerErr() == nil {
-			b.Flush() // covers a buffer that was never Started
+			b.drain() // covers a buffer that was never Started
 		}
 		if b.queue != nil {
 			if err := b.queue.Close(); err != nil {
@@ -383,6 +502,18 @@ func (b *Buffer) Stop() {
 			}
 		}
 	})
+}
+
+// drain flushes the backlog at shutdown, ignoring backoff but bounded in
+// time: whatever is left is in the WAL and replays on the next start.
+func (b *Buffer) drain() {
+	deadline := time.Now().Add(stopDrainBudget)
+	for time.Now().Before(deadline) {
+		remaining, err := b.flushOnce()
+		if err != nil || remaining == 0 {
+			return
+		}
+	}
 }
 
 // WorkerErr reports a latched flush-worker failure (nil while healthy), for
@@ -424,8 +555,9 @@ func (b *Buffer) PushBatch(events []Event) error {
 		b.mu.Unlock()
 		return ErrBufferFull
 	}
-	if len(events) > b.maxSize-len(b.events) {
+	if len(events) > b.maxSize-len(b.events)-b.inFlight {
 		b.mu.Unlock()
+		b.refusedFull.Add(int64(len(events)))
 		return ErrBufferFull
 	}
 	// AUD-015: acquire the whole batch's serialized-byte credit (queued +
@@ -436,9 +568,10 @@ func (b *Buffer) PushBatch(events []Event) error {
 	}
 	if b.bufferedBytes+b.inFlightBytes+cost > b.maxBufferedBytes {
 		b.mu.Unlock()
+		b.refusedFull.Add(int64(len(events)))
 		return ErrBufferFull
 	}
-	var waitOff int64 = -1
+	var waitOff, frameOff int64 = -1, 0
 	if b.queue != nil {
 		off, err := b.queue.AppendBatch(events)
 		if err != nil {
@@ -452,6 +585,7 @@ func (b *Buffer) PushBatch(events []Event) error {
 			return fmt.Errorf("%w: %w", ErrDurabilityUnavailable, err)
 		}
 		b.lastOffset = off
+		frameOff = off
 		if !b.queue.Lossy() {
 			waitOff = off
 		}
@@ -459,6 +593,7 @@ func (b *Buffer) PushBatch(events []Event) error {
 	b.events = append(b.events, events...)
 	for _, e := range events {
 		b.eventBytes = append(b.eventBytes, approxEventBytes(e))
+		b.eventOffs = append(b.eventOffs, frameOff)
 	}
 	b.bufferedBytes += cost
 	shouldFlush := len(b.events) >= b.flushSize
@@ -495,85 +630,190 @@ func (b *Buffer) PushBatch(events []Event) error {
 func (b *Buffer) Avail() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.maxSize - len(b.events)
+	return b.maxSize - len(b.events) - b.inFlight
 }
 
-// Flush drains the buffer and batch-inserts into Nucleus. It is serialized by
-// flushMu so batches are inserted and checkpointed in WAL order — without that,
-// a later batch finishing first could checkpoint past an earlier, still
-// un-inserted batch and drop it on crash.
+// Flush drains the buffer into Nucleus in bounded batches, stopping at the
+// first failed attempt (whose events are requeued). Serialized by flushMu so
+// batches are inserted and checkpointed in WAL order — without that, a later
+// batch finishing first could checkpoint past an earlier, still un-inserted
+// batch and drop it on crash.
 func (b *Buffer) Flush() {
+	for {
+		remaining, err := b.flushOnce()
+		if err != nil || remaining == 0 {
+			return
+		}
+	}
+}
+
+// flushOnce writes at most batchLimit events (extended to a WAL frame
+// boundary) under flushTimeout and returns how many stay queued. On failure
+// the unwritten tail goes back to the front of the buffer, the limit halves,
+// and the next attempt waits out an exponential backoff.
+func (b *Buffer) flushOnce() (remaining int, err error) {
 	b.flushMu.Lock()
 	defer b.flushMu.Unlock()
 
 	b.mu.Lock()
 	if len(b.events) == 0 {
 		b.mu.Unlock()
-		return
+		return 0, nil
 	}
-	batch := b.events
-	batchBytes := b.eventBytes
-	batchCost := b.bufferedBytes
+	k := b.batchLimit
+	if k < minFlushBatch {
+		k = minFlushBatch
+	}
+	if k > len(b.events) {
+		k = len(b.events)
+	}
+	// Never split a WAL frame: the checkpoint after this batch must not
+	// cover an event that is still queued.
+	for b.queue != nil && k < len(b.events) && b.eventOffs[k] == b.eventOffs[k-1] {
+		k++
+	}
+	batch := b.events[:k:k]
+	batchBytes := b.eventBytes[:k:k]
+	batchOffs := b.eventOffs[:k:k]
+	b.events = b.events[k:]
+	b.eventBytes = b.eventBytes[k:]
+	b.eventOffs = b.eventOffs[k:]
+	var batchCost int64
+	for _, n := range batchBytes {
+		batchCost += int64(n)
+	}
 	// AUD-015: detached batches stay on the byte budget as in-flight credit
 	// until their commit outcome is known — released on success, returned to
-	// the queued side on requeue.
-	b.bufferedBytes = 0
+	// the queued side on requeue. The count budget does the same (inFlight).
+	b.bufferedBytes -= batchCost
+	if b.bufferedBytes < 0 {
+		b.bufferedBytes = 0
+	}
 	b.inFlightBytes += batchCost
-	b.eventBytes = nil
-	// Checkpoint target captured with the batch: every buffered event was
-	// WAL-appended at or below lastOffset, so this offset covers exactly this
-	// batch. New pushes after we release mu get a higher offset and a later batch.
-	target := b.lastOffset
-	b.events = make([]Event, 0, b.flushSize)
+	b.inFlight += k
+	// Checkpoint target: the end of the last frame this batch covers. Every
+	// event in it was WAL-appended at or below that offset, and the frame
+	// boundary rule above keeps every still-queued event above it.
+	target := batchOffs[k-1]
+	limit := b.batchLimit
 	b.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), b.flushTimeout)
 	defer cancel()
 
-	b.logger.Info("flushing events", "count", len(batch))
-	if committed, err := b.insertBatch(ctx, batch); err != nil {
-		// Only the unsubmitted tail is re-queued; already-committed chunks are
-		// dropped from the retry set so a later flush cannot double-insert them.
+	write := b.write
+	if write == nil {
+		write = b.insertBatch
+	}
+	b.logger.Debug("flushing events", "count", k)
+	committed, err := write(ctx, batch)
+	if err != nil {
+		// Only the unwritten tail is requeued; the written prefix is
+		// released so a later flush cannot double-insert it. The tail's
+		// outcome is unknown (a timed-out statement may still have landed),
+		// so it loses the minted fast path and goes through the existence
+		// lookup on retry.
 		unsent := batch[committed:]
+		for i := range unsent {
+			unsent[i].minted = false
+		}
 		var unsentBytes int64
 		for _, n := range batchBytes[committed:] {
 			unsentBytes += int64(n)
 		}
-		b.logger.Error("flush failed", "committed", committed, "requeue", len(unsent), "err", err)
-		// We deliberately do NOT checkpoint, so these events stay in the WAL and
-		// a later successful flush checkpoints them via lastOffset.
-		b.requeueFailed(unsent, unsentBytes, batchCost)
-		return
+		b.committed.Add(int64(committed))
+		b.flushFailures.Add(1)
+		b.mu.Lock()
+		// We deliberately do NOT checkpoint, so these events stay in the WAL
+		// and a later successful flush checkpoints them. The requeue and the
+		// in-flight release share one critical section so admission never
+		// sees the batch on neither side of the count budget.
+		b.requeueLocked(unsent, batchOffs[committed:], unsentBytes, batchCost)
+		b.inFlight -= k
+		b.failures++
+		b.flushFailing = true
+		b.lastFlushErr = err.Error()
+		// Split on failure: the next attempt offers half of what this one
+		// could not finish.
+		next := k / 2
+		if next < minFlushBatch {
+			next = minFlushBatch
+		}
+		if next < b.batchLimit {
+			b.batchLimit = next
+		}
+		backoff := b.flushInterval << (b.failures - 1)
+		if backoff <= 0 || backoff > maxFlushBackoff {
+			backoff = maxFlushBackoff
+		}
+		b.nextAttempt = time.Now().Add(backoff)
+		failures, nextLimit := b.failures, b.batchLimit
+		b.mu.Unlock()
+		b.logger.Error("flush failed", "committed", committed, "requeue", len(unsent),
+			"consecutive_failures", failures, "next_batch_limit", nextLimit, "retry_in", backoff, "err", err)
+		return b.Len(), err
 	}
+	b.committed.Add(int64(k))
 	b.mu.Lock()
+	b.inFlight -= k
 	b.inFlightBytes -= batchCost
 	if b.inFlightBytes < 0 {
 		b.inFlightBytes = 0
 	}
+	if b.failures > 0 {
+		b.logger.Info("flush recovered", "after_failures", b.failures, "count", k)
+	}
+	b.failures = 0
+	b.flushFailing = false
+	b.lastFlushErr = ""
+	b.nextAttempt = time.Time{}
+	// Grow back gently (+25%) after a batch that used the whole limit:
+	// doubling straight back into the size that just timed out would make
+	// every other attempt a full-deadline failure.
+	if k >= limit && b.batchLimit < b.maxBatch {
+		grow := b.batchLimit / 4
+		if grow < minFlushBatch {
+			grow = minFlushBatch
+		}
+		b.batchLimit += grow
+		if b.batchLimit > b.maxBatch {
+			b.batchLimit = b.maxBatch
+		}
+	}
+	remaining = len(b.events)
 	b.mu.Unlock()
-	b.logger.Info("flushed events OK", "count", len(batch))
 	if b.queue != nil {
 		if err := b.queue.Checkpoint(target); err != nil {
 			b.logger.Warn("ingest queue: checkpoint failed", "err", err)
 		}
 	}
+	return remaining, nil
 }
 
 // requeueFailed puts a failed batch's uncommitted tail back at the FRONT of
 // the buffer, untruncated. The old code appended only what fit below maxSize
 // and silently dropped the rest under pressure — but the dropped events were
-// already WAL-appended below lastOffset, so the next successful flush
-// checkpointed PAST them and they were lost for good, restart included.
-// Retaining them can temporarily push the buffer over maxSize; Push refuses
-// new events until the retry drains it back down.
-func (b *Buffer) requeueFailed(unsent []Event, unsentBytes, batchCost int64) {
+// already WAL-appended, so the next successful flush checkpointed PAST them
+// and they were lost for good, restart included. Admission counts in-flight
+// events against maxSize, so the requeue lands inside the budget it held.
+func (b *Buffer) requeueFailed(unsent []Event, offs []int64, unsentBytes, batchCost int64) {
 	b.mu.Lock()
-	b.events = append(unsent, b.events...)
-	sizes := make([]int, len(unsent))
+	defer b.mu.Unlock()
+	b.requeueLocked(unsent, offs, unsentBytes, batchCost)
+}
+
+// requeueLocked is requeueFailed with b.mu held.
+func (b *Buffer) requeueLocked(unsent []Event, offs []int64, unsentBytes, batchCost int64) {
+	b.events = append(append(make([]Event, 0, len(unsent)+len(b.events)), unsent...), b.events...)
+	sizes := make([]int, len(unsent), len(unsent)+len(b.eventBytes))
 	for i := range unsent {
 		sizes[i] = approxEventBytes(unsent[i])
 	}
 	b.eventBytes = append(sizes, b.eventBytes...)
+	if len(offs) != len(unsent) {
+		offs = make([]int64, len(unsent))
+	}
+	b.eventOffs = append(append(make([]int64, 0, len(offs)+len(b.eventOffs)), offs...), b.eventOffs...)
 	// In-flight credit for the whole detached batch returns to the queued
 	// side: unsent becomes queued again, committed cost is released.
 	b.inFlightBytes -= batchCost
@@ -581,7 +821,6 @@ func (b *Buffer) requeueFailed(unsent []Event, unsentBytes, batchCost int64) {
 		b.inFlightBytes = 0
 	}
 	b.bufferedBytes += unsentBytes
-	b.mu.Unlock()
 }
 
 // Len returns the current number of buffered events.
@@ -677,29 +916,6 @@ func eventsRecentArgs(dst []any, e *Event) []any {
 // SDKs' bounded retention queues make that window unreachable in practice.
 const flushDedupeHorizon = 24 * time.Hour
 
-// filterUncommitted drops chunk events whose event_id already exists in the
-// events table (F12: the durable dedupe boundary for producer-stable event
-// ids — and, since TO-014, the WAL-recovery dedup too: recovery commits
-// through insertBatch, so already-committed survivors of a crash between DB
-// commit and WAL checkpoint are dropped instead of double-counted). Runs
-// inside the chunk's own transaction; Flush is serialized by flushMu, so
-// within one process the existence check and the INSERT it guards cannot
-// interleave with another flush of the same ids. Fails OPEN on a lookup
-// error (a possible duplicate beats certain data loss).
-func (b *Buffer) filterUncommitted(ctx context.Context, sqlc *nucleus.SQLModel, chunk []Event) []Event {
-	if len(chunk) == 0 {
-		return nil
-	}
-	minTS := chunk[0].Timestamp
-	for _, e := range chunk {
-		if e.Timestamp < minTS {
-			minTS = e.Timestamp
-		}
-	}
-	existing := existingEventKeys(ctx, sqlc, chunk, minTS-flushDedupeHorizon.Milliseconds(), b.logger)
-	return dedupePending(chunk, existing)
-}
-
 func dedupePending(chunk []Event, existing map[eventKey]struct{}) []Event {
 	if existing == nil {
 		existing = make(map[eventKey]struct{}, len(chunk))
@@ -716,62 +932,130 @@ func dedupePending(chunk []Event, existing map[eventKey]struct{}) []Event {
 	return out
 }
 
-// insertBatch inserts events in chunks. Each chunk's events + events_recent
-// inserts run inside a single transaction so a failure of the second can never
-// leave the first committed (which previously let events_recent diverge from
-// events). It returns the number of events successfully committed so the caller
-// re-queues only the unsubmitted tail rather than the whole batch — that whole-
-// batch re-queue was the main way a flush retry double-counted already-inserted
-// events.
+// insertChunkRows is the row count of one INSERT statement (31 columns *
+// 100 rows = 3,100 parameters, far under protocol limits even for wide rows).
+const insertChunkRows = 100
+
+// reconcileGroup is how many events share one existence lookup.
+const reconcileGroup = 500
+
+// insertBatch stores a batch in groups and returns how many events are
+// durably written, so the caller requeues only the unwritten tail.
 //
-// F12: each chunk is first filtered against already-committed event ids, so a
-// client retry that slipped past the admission cache (restart, TTL, concurrent
-// submit) is dropped here instead of double-counted. `committed` still counts
-// the chunk's whole span once its transaction commits: dropped duplicates were
-// acknowledged to their producer by the FIRST successful insert of those ids.
+// Each statement is its own auto-committed INSERT. The pinned Nucleus
+// rebuilds every written table's derived state at COMMIT of an explicit
+// transaction, so a transaction's commit costs O(rows already in the table)
+// however few rows it wrote; at the 50-row-per-transaction granularity this
+// used to run, ingest throughput fell as 1/table-size until every flush
+// timed out (AUDIT_OPEN "perfbudget flush spiral"). An auto-committed
+// statement is maintained incrementally and stays O(rows written).
+//
+// events and events_recent are therefore no longer written atomically
+// together. Convergence replaces atomicity: events goes first, and any
+// event that is not known to be new (a producer-assigned id, a requeued
+// retry whose earlier attempt may have landed, a WAL replay) is reconciled
+// against BOTH tables before writing, so a retry inserts exactly the rows
+// each table is missing. A crash or failure between the two statements
+// leaves the event in the WAL (no checkpoint) and the replay completes
+// events_recent.
+//
+// F12: the reconcile lookup is the durable dedupe boundary for producer
+// ids; Flush is serialized by flushMu, so within one process the lookup and
+// the INSERT it guards cannot interleave with another flush of the same ids.
 func (b *Buffer) insertBatch(ctx context.Context, batch []Event) (committed int, err error) {
-	// Chunk size chosen so each statement stays well under protocol limits
-	// even for wide rows (29 cols * 50 rows = 1450 placeholders).
-	const batchSize = 50
-	for start := 0; start < len(batch); start += batchSize {
-		end := start + batchSize
+	for start := 0; start < len(batch); start += reconcileGroup {
+		end := start + reconcileGroup
 		if end > len(batch) {
 			end = len(batch)
 		}
-		chunk := batch[start:end]
-
-		tx, txErr := b.db.Begin(ctx)
-		if txErr != nil {
-			return committed, fmt.Errorf("batch begin tx %d-%d: %w", start+1, end, txErr)
+		if err := b.insertGroup(ctx, batch[start:end]); err != nil {
+			return committed, fmt.Errorf("batch %d-%d: %w", start+1, end, err)
 		}
-		txErr = withIngestTransaction(ctx, tx, func(txSQL *nucleus.SQLModel) error {
-			filtered := b.filterUncommitted(ctx, txSQL, chunk)
-			if len(filtered) == 0 {
-				return nil
-			}
-			eventsQuery := "INSERT INTO events (" + eventsColList + ") VALUES " + buildPlaceholders(len(filtered), eventsCols)
-			recentQuery := "INSERT INTO events_recent (" + eventsRecentColList + ") VALUES " + buildPlaceholders(len(filtered), eventsRecentCols)
-			eventsArgs := make([]any, 0, len(filtered)*eventsCols)
-			recentArgs := make([]any, 0, len(filtered)*eventsRecentCols)
-			for i := range filtered {
-				eventsArgs = eventArgs(eventsArgs, &filtered[i])
-				recentArgs = eventsRecentArgs(recentArgs, &filtered[i])
-			}
-			if _, err := txSQL.Exec(ctx, eventsQuery, eventsArgs...); err != nil {
-				return fmt.Errorf("batch insert events %d-%d: %w", start+1, end, err)
-			}
-			if _, err := txSQL.Exec(ctx, recentQuery, recentArgs...); err != nil {
-				return fmt.Errorf("batch insert recent %d-%d: %w", start+1, end, err)
-			}
-			return nil
-		})
-		if txErr != nil {
-			return committed, fmt.Errorf("batch transaction %d-%d: %w", start+1, end, txErr)
-		}
-
 		committed = end
 	}
 	return committed, nil
+}
+
+// insertGroup writes one reconcile group: minted events straight into both
+// tables, every other event only into the table(s) it is missing from.
+func (b *Buffer) insertGroup(ctx context.Context, group []Event) error {
+	sqlc := b.db.SQL()
+	var minted, check []Event
+	for _, e := range group {
+		if e.minted {
+			minted = append(minted, e)
+		} else {
+			check = append(check, e)
+		}
+	}
+	toEvents := append([]Event(nil), minted...)
+	toRecent := append([]Event(nil), minted...)
+	if len(check) > 0 {
+		minTS := check[0].Timestamp
+		for _, e := range check {
+			if e.Timestamp < minTS {
+				minTS = e.Timestamp
+			}
+		}
+		minTS -= flushDedupeHorizon.Milliseconds()
+		inEvents, err := existingEventKeys(ctx, sqlc, "events", check, minTS, b.logger)
+		if err != nil {
+			return err
+		}
+		// Duplicates inside the group collapse too (dedupePending tracks
+		// the identities it keeps).
+		var stored []Event
+		seen := make(map[eventKey]struct{}, len(check))
+		for _, e := range check {
+			k := eventKey{SiteID: e.SiteID, EventID: e.EventID}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
+			if _, ok := inEvents[k]; ok {
+				stored = append(stored, e)
+				continue
+			}
+			toEvents = append(toEvents, e)
+			toRecent = append(toRecent, e)
+		}
+		if len(stored) > 0 {
+			// Already in events: a producer retry (nothing to do) or the
+			// tail of an attempt that stopped between the two tables
+			// (events_recent still missing it).
+			inRecent, err := existingEventKeys(ctx, sqlc, "events_recent", stored, minTS, b.logger)
+			if err != nil {
+				return err
+			}
+			if inRecent != nil {
+				toRecent = append(toRecent, dedupePending(stored, inRecent)...)
+			}
+		}
+	}
+	if err := insertRows(ctx, sqlc, "events", eventsColList, eventsCols, toEvents, eventArgs); err != nil {
+		return err
+	}
+	return insertRows(ctx, sqlc, "events_recent", eventsRecentColList, eventsRecentCols, toRecent, eventsRecentArgs)
+}
+
+// insertRows writes rows as auto-committed multi-row INSERT statements of
+// insertChunkRows each.
+func insertRows(ctx context.Context, sqlc *nucleus.SQLModel, table, cols string, ncols int, rows []Event, args func([]any, *Event) []any) error {
+	for start := 0; start < len(rows); start += insertChunkRows {
+		end := start + insertChunkRows
+		if end > len(rows) {
+			end = len(rows)
+		}
+		vals := make([]any, 0, (end-start)*ncols)
+		for i := start; i < end; i++ {
+			vals = args(vals, &rows[i])
+		}
+		q := "INSERT INTO " + table + " (" + cols + ") VALUES " + buildPlaceholders(end-start, ncols)
+		if _, err := sqlc.Exec(ctx, q, vals...); err != nil {
+			return fmt.Errorf("insert %s rows %d-%d: %w", table, start+1, end, err)
+		}
+	}
+	return nil
 }
 
 // SetErasureLookup installs the identity tombstone check without a persons
@@ -800,24 +1084,4 @@ func (b *Buffer) checkErasure(ctx context.Context, e *Event) error {
 		return &neutron.AppError{Status: 410, Title: "Gone", Detail: "identity has been erased"}
 	}
 	return nil
-}
-
-// Deferred rollback releases the pooled connection on EVERY exit, including
-// panic and expired flush contexts. Commit/rollback after completion is safe.
-type ingestTransaction interface {
-	SQL() *nucleus.SQLModel
-	Commit(context.Context) error
-	Rollback(context.Context) error
-}
-
-func withIngestTransaction(ctx context.Context, tx ingestTransaction, work func(*nucleus.SQLModel) error) error {
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
-	if err := work(tx.SQL()); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
 }

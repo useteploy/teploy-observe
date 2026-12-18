@@ -209,3 +209,59 @@ func TestFlush_CrossSiteEventIDsAreDistinct(t *testing.T) {
 		t.Fatalf("site B: the same event id under another site must store its own record, got %d", got)
 	}
 }
+
+// TestFlushReconcilesEventsRecentAfterPartialWrite: the two tables are
+// written by separate auto-committed statements (a Nucleus explicit
+// transaction's COMMIT costs O(table size), see insertBatch), so a flush can
+// stop after events and before events_recent. The retry (or WAL replay)
+// must complete events_recent without duplicating events, and a minted
+// event's fast path must write both tables once.
+func TestFlushReconcilesEventsRecentAfterPartialWrite(t *testing.T) {
+	db := testBufferDB(t)
+	buf := NewBuffer(db, 1000, 1000, time.Hour, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	ctx := context.Background()
+	site := fmt.Sprintf("reconcile-%d", time.Now().UnixNano())
+	ts := time.Now().UnixMilli()
+	half := producerEvent(fmt.Sprintf("%s-half", site), site, ts)
+	minted := producerEvent(fmt.Sprintf("%s-minted", site), site, ts)
+	minted.minted = true
+
+	// Simulate the interrupted attempt: the row reached events only.
+	if err := insertRows(ctx, db.SQL(), "events", eventsColList, eventsCols, []Event{half}, eventArgs); err != nil {
+		t.Fatal(err)
+	}
+	// The retry carries fresh admission timestamps, like any requeue.
+	retry := half
+	retry.Timestamp = ts + 1000
+	if err := buf.PushBatch([]Event{retry, minted}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Flush()
+	// And once more, as a second replay of both: nothing may change.
+	again := minted
+	again.minted = false
+	if err := buf.PushBatch([]Event{retry, again}); err != nil {
+		t.Fatal(err)
+	}
+	buf.Flush()
+
+	count := func(table, id string) int {
+		rows, err := nucleus.Query[struct {
+			N string `db:"n"`
+		}](ctx, db.SQL(), "SELECT CAST(COUNT(*) AS TEXT) AS n FROM "+table+" WHERE site_id = $1 AND event_id = $2", site, id)
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("count %s: %v", table, err)
+		}
+		var n int
+		fmt.Sscanf(rows[0].N, "%d", &n)
+		return n
+	}
+	for _, id := range []string{half.EventID, minted.EventID} {
+		if e, r := count("events", id), count("events_recent", id); e != 1 || r != 1 {
+			t.Fatalf("%s: events=%d events_recent=%d, want 1/1", id, e, r)
+		}
+	}
+	if st := buf.Stats(); st.Committed != 4 || st.FlushFailing {
+		t.Fatalf("stats: %+v", st)
+	}
+}

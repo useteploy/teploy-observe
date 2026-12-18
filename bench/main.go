@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -22,24 +23,38 @@ type Config struct {
 	Concurrency int
 	Mode        string // analytics, errors, traces, queries, all
 	QueryToken  string
+	// Rate is the total offered request rate (open loop, spread across the
+	// workers); 0 runs closed-loop, each worker sending as fast as it can.
+	Rate float64
+	// EventIDs gives every analytics event a producer event_id, the way the
+	// browser and Python SDKs send them (the server then runs the
+	// event-id dedupe path instead of minting ids).
+	EventIDs bool
 }
 
 type Results struct {
-	Mode        string  `json:"mode"`
-	Target      string  `json:"target"`
-	Duration    string  `json:"duration"`
-	Concurrency int     `json:"concurrency"`
-	TotalReqs   int64   `json:"total_requests"`
-	SuccessReqs int64   `json:"success_requests"`
-	FailedReqs  int64   `json:"failed_requests"`
-	Throughput  float64 `json:"throughput_rps"`
-	LatencyP50  float64 `json:"latency_p50_ms"`
-	LatencyP95  float64 `json:"latency_p95_ms"`
-	LatencyP99  float64 `json:"latency_p99_ms"`
-	LatencyAvg  float64 `json:"latency_avg_ms"`
-	LatencyMin  float64 `json:"latency_min_ms"`
-	LatencyMax  float64 `json:"latency_max_ms"`
-	BytesSent   int64   `json:"bytes_sent"`
+	Mode        string `json:"mode"`
+	Target      string `json:"target"`
+	Duration    string `json:"duration"`
+	Concurrency int    `json:"concurrency"`
+	TotalReqs   int64  `json:"total_requests"`
+	SuccessReqs int64  `json:"success_requests"`
+	FailedReqs  int64  `json:"failed_requests"`
+	// Throughput counts successful requests only; OfferedRPS counts every
+	// request sent. StatusCounts splits them by HTTP status ("transport" for
+	// requests that got no response), so a run that is mostly 429/503 is
+	// visible as such instead of as a low throughput number.
+	Throughput   float64          `json:"throughput_rps"`
+	OfferedRPS   float64          `json:"offered_rps"`
+	TargetRate   float64          `json:"target_rate,omitempty"`
+	StatusCounts map[string]int64 `json:"status_counts"`
+	LatencyP50   float64          `json:"latency_p50_ms"`
+	LatencyP95   float64          `json:"latency_p95_ms"`
+	LatencyP99   float64          `json:"latency_p99_ms"`
+	LatencyAvg   float64          `json:"latency_avg_ms"`
+	LatencyMin   float64          `json:"latency_min_ms"`
+	LatencyMax   float64          `json:"latency_max_ms"`
+	BytesSent    int64            `json:"bytes_sent"`
 }
 
 var (
@@ -72,6 +87,8 @@ func main() {
 	flag.IntVar(&cfg.Concurrency, "c", 10, "Concurrent workers")
 	flag.StringVar(&cfg.Mode, "mode", "all", "Benchmark mode: analytics, errors, traces, queries, all, stress")
 	flag.StringVar(&cfg.QueryToken, "token", "", "JWT token for query benchmarks")
+	flag.Float64Var(&cfg.Rate, "rate", 0, "Total offered req/s across workers (open loop); 0 = closed loop")
+	flag.BoolVar(&cfg.EventIDs, "event-ids", false, "Send SDK-style producer event_ids (exercises the dedupe path)")
 	flag.Parse()
 
 	if cfg.APIKey == "" || cfg.SiteID == "" {
@@ -104,11 +121,12 @@ func main() {
 		r := runBenchmark(client, cfg, mode)
 		allResults = append(allResults, r)
 
-		fmt.Printf("  Throughput: %.0f req/s\n", r.Throughput)
+		fmt.Printf("  Throughput: %.0f req/s successful (%.0f req/s offered)\n", r.Throughput, r.OfferedRPS)
 		fmt.Printf("  Latency:   p50=%.1fms  p95=%.1fms  p99=%.1fms  avg=%.1fms\n",
 			r.LatencyP50, r.LatencyP95, r.LatencyP99, r.LatencyAvg)
 		fmt.Printf("  Requests:  %d total, %d success, %d failed\n",
 			r.TotalReqs, r.SuccessReqs, r.FailedReqs)
+		fmt.Printf("  Statuses:  %v\n", r.StatusCounts)
 		fmt.Printf("  Data sent: %.1f MB\n", float64(r.BytesSent)/1024/1024)
 	}
 
@@ -123,6 +141,7 @@ func runBenchmark(client *http.Client, cfg Config, mode string) Results {
 	var bytesSent atomic.Int64
 	var mu sync.Mutex
 	var latencies []float64
+	statuses := map[string]int64{}
 
 	deadline := time.Now().Add(cfg.Duration)
 	var wg sync.WaitGroup
@@ -133,9 +152,23 @@ func runBenchmark(client *http.Client, cfg Config, mode string) Results {
 			defer wg.Done()
 			rng := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
 			var localLats []float64
+			localStatus := map[string]int64{}
+			var pace *time.Ticker
+			if cfg.Rate > 0 {
+				pace = time.NewTicker(time.Duration(float64(cfg.Concurrency) / cfg.Rate * float64(time.Second)))
+				defer pace.Stop()
+			}
+			seq := 0
 
 			for time.Now().Before(deadline) {
+				if pace != nil {
+					<-pace.C
+				}
+				seq++
 				body := generatePayload(mode, cfg.SiteID, rng)
+				if cfg.EventIDs && mode == "analytics" {
+					body = analyticsPayloadWithID(cfg.SiteID, rng, fmt.Sprintf("bench-%d-%d-%d", time.Now().UnixNano()%1e9, workerID, seq))
+				}
 				url := endpointURL(cfg.Target, mode)
 
 				req, _ := http.NewRequest("POST", url, bytes.NewReader(body))
@@ -158,7 +191,17 @@ func runBenchmark(client *http.Client, cfg Config, mode string) Results {
 				} else {
 					success.Add(1)
 				}
+				if err != nil || resp == nil {
+					localStatus["transport"]++
+				} else {
+					localStatus[fmt.Sprint(resp.StatusCode)]++
+				}
 				if resp != nil {
+					// Drain before closing: an unread body makes the
+					// transport discard the connection, so every request
+					// opened a new one and long runs exhausted ephemeral
+					// ports (transport errors counted as server failures).
+					_, _ = io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
 				bytesSent.Add(int64(len(body)))
@@ -167,6 +210,9 @@ func runBenchmark(client *http.Client, cfg Config, mode string) Results {
 
 			mu.Lock()
 			latencies = append(latencies, localLats...)
+			for k, v := range localStatus {
+				statuses[k] += v
+			}
 			mu.Unlock()
 		}(i)
 	}
@@ -176,18 +222,21 @@ func runBenchmark(client *http.Client, cfg Config, mode string) Results {
 	sort.Float64s(latencies)
 	n := len(latencies)
 	r := Results{
-		Mode:        mode,
-		Target:      cfg.Target,
-		Duration:    cfg.Duration.String(),
-		Concurrency: cfg.Concurrency,
-		TotalReqs:   total.Load(),
-		SuccessReqs: success.Load(),
-		FailedReqs:  failed.Load(),
-		BytesSent:   bytesSent.Load(),
+		Mode:         mode,
+		Target:       cfg.Target,
+		Duration:     cfg.Duration.String(),
+		Concurrency:  cfg.Concurrency,
+		TotalReqs:    total.Load(),
+		SuccessReqs:  success.Load(),
+		FailedReqs:   failed.Load(),
+		BytesSent:    bytesSent.Load(),
+		TargetRate:   cfg.Rate,
+		StatusCounts: statuses,
 	}
 
 	elapsed := cfg.Duration.Seconds()
 	r.Throughput = float64(r.SuccessReqs) / elapsed
+	r.OfferedRPS = float64(r.TotalReqs) / elapsed
 
 	if n > 0 {
 		r.LatencyMin = latencies[0]
@@ -236,6 +285,20 @@ func generatePayload(mode, siteID string, rng *rand.Rand) []byte {
 func analyticsPayload(siteID string, rng *rand.Rand) []byte {
 	p := map[string]any{
 		"site_id":    siteID,
+		"event_type": "pageview",
+		"url":        fmt.Sprintf("https://test.local%s", paths[rng.Intn(len(paths))]),
+		"title":      "Test Page",
+		"language":   "en-US",
+		"screen":     "1920x1080",
+	}
+	b, _ := json.Marshal(p)
+	return b
+}
+
+func analyticsPayloadWithID(siteID string, rng *rand.Rand, id string) []byte {
+	p := map[string]any{
+		"site_id":    siteID,
+		"event_id":   id,
 		"event_type": "pageview",
 		"url":        fmt.Sprintf("https://test.local%s", paths[rng.Intn(len(paths))]),
 		"title":      "Test Page",
