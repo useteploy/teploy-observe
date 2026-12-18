@@ -14,6 +14,24 @@ report lives outside the repo) — remediation record below. Round 4: audit
 passes 1-5) are closed history; their one surviving item is folded into F16
 below.
 
+## 2026-12-17 - Fixed: retention stalled on replacing_mergetree versions
+
+Production logged `retention: service_stats DELETE exposed 25 physical rows
+beyond the N selected identities` at startup. The identity scan sees one row
+per identity; the DELETE removes every physical version, including
+superseded ones a merge has not collapsed yet. The guard compared the two,
+refused and rolled back, and every later run selected the same chunk, so
+service_stats retention never ran again. Not an engine defect: a DELETE
+reporting the physical rows it removed is correct. Fix
+(`internal/jobs/retention_bounded.go`): the guard enforces the physical
+per-statement budget (`retentionChunkSize`), over-budget chunks retry with
+half the identities, and the DELETE repeats the policy predicate. Test:
+`TestRetentionDeletesSupersededVersionsOfExpiredRows` (Nucleus-gated;
+fails on the old code with the production message). Residual: a single
+identity with more than 5,000 unmerged versions is still refused
+(`TestRetentionReplacingCopiesNeverCommitOversizedDelete`), which would need
+a merge before retention can take it.
+
 ## Security audit 2026-12 (Observe findings; report lives outside the repo)
 
 Fixed in source on `fix/security-audit-2026-12` (one commit each, titles in

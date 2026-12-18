@@ -2,6 +2,7 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -45,6 +46,7 @@ func (r *RetentionService) cleanupWhere(ctx context.Context, table, where string
 		return 0, fmt.Errorf("no bounded retention identity for %s", table)
 	}
 	var total int64
+	limit := retentionChunkSize
 	for {
 		if err := ctx.Err(); err != nil {
 			return total, err
@@ -59,7 +61,7 @@ func (r *RetentionService) cleanupWhere(ctx context.Context, table, where string
 				defer cancel()
 				tx.Rollback(cleanup)
 			}()
-			n, err := deleteRetentionChunk(ctx, tx.SQL(), table, where, args, keys)
+			n, err := deleteRetentionChunkLimit(ctx, tx.SQL(), table, where, args, keys, limit)
 			if err != nil {
 				return 0, err
 			}
@@ -68,6 +70,12 @@ func (r *RetentionService) cleanupWhere(ctx context.Context, table, where string
 			}
 			return n, nil
 		}()
+		if errors.Is(err, errRetentionOversized) && limit > 1 {
+			// Superseded versions made this chunk's physical delete larger
+			// than the budget (rolled back): retry with fewer identities.
+			limit /= 2
+			continue
+		}
 		if err != nil {
 			return total, err
 		}
@@ -95,6 +103,11 @@ type retentionIdentRow struct {
 	Ident string `db:"ident"`
 }
 
+// errRetentionOversized marks a chunk whose physical DELETE exceeded the
+// per-statement budget; the transaction is rolled back and cleanupWhere
+// retries with fewer identities.
+var errRetentionOversized = errors.New("retention: bounded physical DELETE required")
+
 // deleteRetentionChunk deletes at most retentionChunkSize rows matching
 // where, in two statements on the caller's snapshot: a bounded scan reads
 // each candidate's identity (engine-computed, LIMIT-retentionChunkSize),
@@ -110,30 +123,52 @@ type retentionIdentRow struct {
 // constant nesting depth and the engine matches it in one pass (measured:
 // 479ms for a 5000-of-6001 tie delete). The affected-row check keeps the
 // physical-delete budget: an engine reporting more physical versions than
-// the selected visible set is refused, never silently truncated.
+// the selected visible set is fine as long as the statement stays inside
+// the physical budget (retentionChunkSize).
+//
+// Versions: replacing_mergetree tables (service_stats, stats_hourly, ...)
+// keep superseded versions until a merge, and the identity scan sees one
+// row per identity while the DELETE removes every physical version. That
+// is the policy, not an overshoot: the identity includes the retention
+// column, so every version of an expired identity is itself expired - and
+// the DELETE also repeats the policy predicate, so it can only ever remove
+// rows the policy selects. The old guard compared the physical count with
+// the number of identities and refused any superseded version, which
+// stalled a table's retention for good (the next run selected the same
+// chunk). Only a DELETE larger than the physical budget is refused now
+// (errRetentionOversized), and cleanupWhere retries it with fewer
+// identities.
 func deleteRetentionChunk(ctx context.Context, sql *nucleus.SQLModel, table, where string, args []any, keys []string) (int64, error) {
+	return deleteRetentionChunkLimit(ctx, sql, table, where, args, keys, retentionChunkSize)
+}
+
+func deleteRetentionChunkLimit(ctx context.Context, sql *nucleus.SQLModel, table, where string, args []any, keys []string, limit int) (int64, error) {
 	if len(keys) == 0 {
 		return 0, fmt.Errorf("retention: %s has no identity keys", table)
 	}
+	if limit < 1 || limit > retentionChunkSize {
+		limit = retentionChunkSize
+	}
 	ident := retentionIdentityExpr(keys)
 	rows, err := nucleus.Query[retentionIdentRow](ctx, sql,
-		fmt.Sprintf("SELECT %s AS ident FROM %s WHERE %s LIMIT %d", ident, table, where, retentionChunkSize), args...)
+		fmt.Sprintf("SELECT %s AS ident FROM %s WHERE %s LIMIT %d", ident, table, where, limit), args...)
 	if err != nil || len(rows) == 0 {
 		return 0, err
 	}
 	placeholders := make([]string, len(rows))
-	vals := make([]any, len(rows))
+	vals := append(make([]any, 0, len(args)+len(rows)), args...)
 	for i, r := range rows {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
-		vals[i] = r.Ident
+		placeholders[i] = fmt.Sprintf("$%d", len(args)+i+1)
+		vals = append(vals, r.Ident)
 	}
-	n, err := sql.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s IN (%s)",
-		table, ident, strings.Join(placeholders, ",")), vals...)
+	n, err := sql.Exec(ctx, fmt.Sprintf("DELETE FROM %s WHERE (%s) AND %s IN (%s)",
+		table, where, ident, strings.Join(placeholders, ",")), vals...)
 	if err != nil {
 		return 0, err
 	}
-	if n > int64(len(rows)) {
-		return 0, fmt.Errorf("retention: %s DELETE exposed %d physical rows beyond the %d selected identities; rolling back (bounded physical DELETE required)", table, n, len(rows))
+	if n > retentionChunkSize {
+		return 0, fmt.Errorf("%w: %s DELETE removed %d physical rows for %d selected identities (budget %d); rolling back",
+			errRetentionOversized, table, n, len(rows), retentionChunkSize)
 	}
 	return n, nil
 }
