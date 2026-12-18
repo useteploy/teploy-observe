@@ -175,8 +175,10 @@ Declared limits, fixture-tested scale points, and where to read them live:
   p95; 58 req/s OTLP traces (2 spans/request) at 66 ms p95; error events
   are rate-limited per site (default 1000 events/s,
   `OBSERVE_RATE_LIMIT`). Memory 91 MB idle / 124 MB after the full bench.
-  The CI-enforced ingest budget (weekly, GitHub-hosted runner) is
-  10,000 events/s sustained with p95 < 50 ms —
+  The CI-enforced ingest floor (weekly, GitHub-hosted runner) is 1,400
+  events/s offered for 10 minutes with <1% failed requests, p95 <= 50 ms
+  and every accepted event stored; 10,000 events/s is the real-hardware
+  goal, not a CI result —
   [docs/operations/perf-budget.md](docs/operations/perf-budget.md).
 - **Query admission** (refusals are labeled 429/504, never truncated
   answers): per-query row budget 1M, wall-time 30 s, 8 global / 4

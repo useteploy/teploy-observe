@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"github.com/neutron-build/neutron/go/neutron"
-	"github.com/neutron-build/neutron/go/nucleus"
 	"github.com/useteploy/teploy-observe/internal/identity"
 	"io"
 	"log/slog"
@@ -169,45 +168,5 @@ func TestPendingDedupeHandlesFailedPersistedLookup(t *testing.T) {
 	got := dedupePending(events, nil)
 	if len(got) != 1 || len(events) != 2 {
 		t.Fatalf("failed-lookup pending dedupe: %+v", got)
-	}
-}
-
-type fakeIngestTransaction struct {
-	rollback        bool
-	commit          bool
-	cleanupCanceled bool
-}
-
-func (f *fakeIngestTransaction) SQL() *nucleus.SQLModel       { return nil }
-func (f *fakeIngestTransaction) Commit(context.Context) error { f.commit = true; return nil }
-func (f *fakeIngestTransaction) Rollback(ctx context.Context) error {
-	f.rollback = true
-	f.cleanupCanceled = ctx.Err() != nil
-	return nil
-}
-func TestIngestTransactionReleasesOnPanicAndCanceledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	for _, panicWork := range []bool{false, true} {
-		tx := &fakeIngestTransaction{}
-		func() {
-			defer func() {
-				if recovered := recover(); (recovered != nil) != panicWork {
-					t.Fatalf("unexpected panic: %v", recovered)
-				}
-			}()
-			err := withIngestTransaction(ctx, tx, func(*nucleus.SQLModel) error {
-				if panicWork {
-					panic("injected work failure")
-				}
-				return ctx.Err()
-			})
-			if !panicWork && err == nil {
-				t.Fatal("work error lost")
-			}
-		}()
-		if !tx.rollback || tx.commit || tx.cleanupCanceled {
-			t.Fatalf("transaction leaked/cleanup canceled: %+v", tx)
-		}
 	}
 }

@@ -50,7 +50,7 @@ func queueError(q *ingest.DiskQueue) error {
 
 // Readiness aggregates independent signal failures; an event queue failure
 // must never hide the error queue or make the process ready.
-func readinessFailures(eventsMemory, errorsMemory bool, eventWorker, errorWorker, eventWAL, errorWAL error, errorFlush bool) []string {
+func readinessFailures(eventsMemory, errorsMemory bool, eventWorker, errorWorker, eventWAL, errorWAL error, errorFlush, eventFlush bool) []string {
 	var failures []string
 	if eventsMemory {
 		failures = append(failures, "memory-only")
@@ -72,6 +72,12 @@ func readinessFailures(eventsMemory, errorsMemory bool, eventWorker, errorWorker
 	}
 	if errorFlush {
 		failures = append(failures, "error-flush-failing")
+	}
+	if eventFlush {
+		// The events store is refusing or timing out writes: accepted
+		// events are safe in the WAL but not reaching the database, and
+		// admission will shed with 429 once the queue fills.
+		failures = append(failures, "flush-failing")
 	}
 	return failures
 }

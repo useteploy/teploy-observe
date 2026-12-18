@@ -288,11 +288,11 @@ func prepareEventWithMode(ctx context.Context, input IngestInput, salt string, s
 
 	sessionID := session.ID(siteID, ip, ua, salt)
 	visitID := session.VisitID(sessionID, now)
-	eventID := generateID()
+	eventID, minted := generateID(), true
 	if validProducerID(input.EventID) {
 		// F12: stable producer-side event id - the identity that survives
 		// requeue and retry, letting the flush path deduplicate.
-		eventID = input.EventID
+		eventID, minted = input.EventID, false
 	}
 	parsed := ParseUA(ua)
 	country := geo.Lookup(ip)
@@ -377,6 +377,7 @@ func prepareEventWithMode(ctx context.Context, input IngestInput, salt string, s
 
 	e := &Event{
 		EventID:        eventID,
+		minted:         minted,
 		TenantID:       "default",
 		SiteID:         siteID,
 		SessionID:      sessionID,

@@ -41,16 +41,16 @@ func TestBoundedRequestBodyBeforeBinder(t *testing.T) {
 }
 
 func TestReadinessEveryFailureCombination(t *testing.T) {
-	for mask := 0; mask < 128; mask++ {
+	for mask := 0; mask < 256; mask++ {
 		es := func(bit int) error {
 			if mask&(1<<bit) != 0 {
 				return errors.New("fixture failure")
 			}
 			return nil
 		}
-		got := readinessFailures(mask&1 != 0, mask&2 != 0, es(2), es(3), es(4), es(5), mask&64 != 0)
+		got := readinessFailures(mask&1 != 0, mask&2 != 0, es(2), es(3), es(4), es(5), mask&64 != 0, mask&128 != 0)
 		want := 0
-		for i := 0; i < 7; i++ {
+		for i := 0; i < 8; i++ {
 			if mask&(1<<i) != 0 {
 				want++
 			}

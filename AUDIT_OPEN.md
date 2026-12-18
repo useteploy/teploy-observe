@@ -14,6 +14,112 @@ report lives outside the repo) — remediation record below. Round 4: audit
 passes 1-5) are closed history; their one surviving item is folded into F16
 below.
 
+## 2026-12-17 - Fixed: perfbudget flush spiral; OPEN (upstream): Nucleus COMMIT cost grows with table size
+
+The weekly perf budget never passed (2026-05-29 onward). Its "~836 req/s"
+counted acknowledged requests only. 60-80% of requests were refused, and
+almost nothing was written. In the 2026-12-13 run, after the first ~4k
+events every flush timed out ("batch transaction ... context deadline
+exceeded" / "conn closed"), and the requeued backlog grew to ~435k events
+that never reached Nucleus.
+
+Root cause, measured against the pinned engine (Neutron submodule,
+Nucleus v1.0.2; see the upstream entry below):
+
+1. ENGINE: COMMIT of an explicit transaction rebuilds the derived state of
+   every table the transaction wrote (`executor/txn.rs` commit_transaction
+   -> `rebuild_table_derived_state` for `derived_dirty_tables`, plus GIN
+   when JSONB was written). A commit therefore costs O(rows already in the
+   table), however few rows it wrote. Auto-committed statements are
+   maintained incrementally and stay O(rows written). Probe numbers on a
+   5-column table with JSONB (local, release build, 4 GB budget) are below.
+   The same curve appears without the JSONB column (~0.5 us/row) and does
+   not change with `NUCLEUS_MAX_MEMORY_MB` (512 vs 4096 measured).
+
+   | rows in table | auto-commit INSERT 50 | COMMIT, 1 row | COMMIT, 500 rows |
+   | ---: | ---: | ---: | ---: |
+   | 1,601 | 6 ms | 9 ms | 12 ms |
+   | 20,803 | 5 ms | 28 ms | 22 ms |
+   | 81,005 | 7 ms | 66 ms | 73 ms |
+
+   Observe wrote events + events_recent in one transaction per 50 rows.
+   Per-flush committed counts in the CI log fit rate x table-size ~=
+   constant (4,950 rows/10 s at 9k rows; 550 rows/10 s at 64k).
+2. OBSERVE: Flush detached the WHOLE buffer under one 10 s deadline, and
+   in-flight events did not count against `OBSERVE_BUFFER_SIZE`. A stalled
+   flush let admission refill the buffer behind it, the requeue stacked the
+   two, and the backlog grew by a full buffer per failed attempt until only
+   the 256 MiB byte budget stopped it. The cost was retried every interval
+   with no backoff.
+3. OBSERVE: the flush-time event-id lookup (F12) ran once per 50-row chunk
+   and is a full scan: `events` has no index, so it costs O(table) as well.
+   A lookup that hit the deadline left the transaction's connection closed
+   by pgx's cancel, which is the "conn closed" in the logs. pgx discards a
+   cancelled connection and the pool does not reuse it, so there was no
+   stale-connection bug. The next statement on the same transaction simply
+   failed.
+4. HARNESS: the bench closed response bodies unread, so every request
+   opened a new connection and long runs hit ephemeral-port exhaustion.
+   Those transport errors counted as server failures. The pre-auth
+   known-key bucket (a quarter of `OBSERVE_INGEST_GLOBAL_RATE_LIMIT`, 1,250
+   req/s by default) also capped a single-key bench.
+
+Fix (`fix/flush-overload`):
+
+- `insertBatch` writes auto-committed 100-row INSERTs. events and
+  events_recent converge instead of committing atomically: events goes
+  first, and any event not known to be new is reconciled against BOTH
+  tables, so a retry or WAL replay completes whichever table is missing it
+  (`TestFlushReconcilesEventsRecentAfterPartialWrite`).
+- Ids minted by this process and never offered to the store skip the
+  lookup. Producer ids, requeues and WAL replays still take it, 500 ids per
+  query.
+- Each flush writes at most `batch_limit` (5,000) events. The limit halves
+  after a failure and grows back 25% per full success. Failed attempts back
+  off exponentially (flush interval x 2^n, max 30 s). Partial drains
+  checkpoint the WAL only at frame boundaries they fully cover.
+- In-flight events count against the queue cap, so overload is shed with
+  429 (`refused_full`) instead of being queued without bound.
+- `/healthz` `events` reports `committed`, `pending`, `in_flight`,
+  `refused_full`, `flush_failing`, `consecutive_failures`,
+  `flush_failures`, `last_flush_error` and `batch_limit`. Readiness reports
+  `flush-failing` (503) while flushes fail.
+- Spiral regression test: `TestBuffer_OverloadDegradesInsteadOfSpiralling`
+  uses a fake store that only finishes ~200 rows per deadline. On the old
+  write path it stored 0 of 38,500 accepted events (the queue grew past its
+  2,000 cap). Now everything accepted is stored exactly once, the queue
+  peaks at the cap, and the excess gets 429.
+- Harness: bodies drained, status counts, open-loop `-rate`, SDK-style
+  `-event-ids`. perfbudget.sh fails unless the backlog drains after the
+  run. The workflow sets `NUCLEUS_MAX_MEMORY_MB` and raises the pre-auth
+  ceiling.
+
+GitHub runner, 10 min, closed loop, 256 workers, same harness (before = this
+harness on unchanged main ingest):
+
+| | before | after |
+| --- | ---: | ---: |
+| acknowledged req/s | 850 | 1,768 |
+| refused (429) | 80% | 59% (offered 4.3k/s, above write capacity) |
+| events committed | 84,153 of 509,971 accepted | 1,060,833 of 1,060,833 |
+| failed flushes | 67 | 0 |
+| backlog after run | 425,818, never drained | drained in 12 s |
+
+OPEN:
+- UPSTREAM (Nucleus, release held): explicit-transaction COMMIT is O(table
+  size). It is logged in the private upstream log with this repro. Other
+  Observe writers that use explicit transactions on large tables (the
+  retention chunks, rollups, erasure) pay the same cost per commit. They
+  were not changed here.
+- SDK-shaped traffic (producer event ids) still pays the O(table) event-id
+  lookup (one scan per 500 ids): 538 acknowledged req/s on the same
+  runner, with the committed rate falling as the table grows (253k of 323k
+  accepted committed at run end). It degrades gracefully (bounded queue,
+  429), but it is the real-traffic ceiling. Candidate: a secondary index on
+  `events(event_id)` / `events_recent(event_id)`. On the pinned engine it
+  cut a 500-id lookup from 499 ms to 20 ms at 80k rows, but it needs owner
+  sign-off and validation on the production engine build before a
+  migration ships.
 ## 2026-12-17 - Fixed: retention stalled on replacing_mergetree versions
 
 Production logged `retention: service_stats DELETE exposed 25 physical rows

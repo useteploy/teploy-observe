@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand"
 	"net/http"
 	"os"
@@ -190,6 +191,11 @@ func stressMain() {
 					stats.failedReqs.Add(1)
 				}
 				if resp != nil {
+					// Drain before closing: an unread body makes the
+					// transport discard the connection, so every request
+					// opened a new one and long runs exhausted ephemeral
+					// ports (transport errors counted as server failures).
+					_, _ = io.Copy(io.Discard, resp.Body)
 					resp.Body.Close()
 				}
 			}

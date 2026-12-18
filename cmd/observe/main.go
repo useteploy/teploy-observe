@@ -1782,7 +1782,7 @@ func main() {
 			writeJSONError(w, http.StatusServiceUnavailable, "database unavailable")
 			return
 		}
-		failures := readinessFailures(walDegraded, errorWalDegraded, buf.WorkerErr(), errorBuf.WorkerErr(), queueError(eventsQ), queueError(errorsQ), errorBuf.Stats().FlushFailing)
+		failures := readinessFailures(walDegraded, errorWalDegraded, buf.WorkerErr(), errorBuf.WorkerErr(), queueError(eventsQ), queueError(errorsQ), errorBuf.Stats().FlushFailing, buf.FlushFailing())
 		degraded := len(failures) != 0
 		durability := "wal"
 		if degraded {
