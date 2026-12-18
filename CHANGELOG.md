@@ -4,6 +4,11 @@ All notable changes to Observe are recorded here.
 
 ## Unreleased
 
+## v0.3.1 — 2026-12-20
+
+v0.3.0 was tagged but never published. This release contains everything
+listed under it as well.
+
 ### Security
 
 - **A configured install no longer reopens unauthenticated if every local
