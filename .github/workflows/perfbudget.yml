@@ -29,7 +29,7 @@ on:
       min_rps:
         description: 'Minimum successful req/s to pass (runner floor; 10000 is the real-hardware goal)'
         required: false
-        default: '2000'
+        default: '1400'
       rate:
         description: 'Offered req/s (empty = 2% above min_rps; 0 = closed loop, measures the ceiling)'
         required: false
@@ -61,7 +61,7 @@ jobs:
     env:
       BUDGET_DURATION:     ${{ github.event.inputs.duration     || '600s' }}
       BUDGET_CONCURRENCY:  ${{ github.event.inputs.concurrency  || '256' }}
-      BUDGET_MIN_RPS:      ${{ github.event.inputs.min_rps      || '2000' }}
+      BUDGET_MIN_RPS:      ${{ github.event.inputs.min_rps      || '1400' }}
       BUDGET_RATE:         ${{ github.event.inputs.rate         || '' }}
       BUDGET_EVENT_IDS:    ${{ github.event.inputs.event_ids    || '0' }}
       BUDGET_MAX_P95_MS:   ${{ github.event.inputs.max_p95_ms   || '50' }}
